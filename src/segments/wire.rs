@@ -110,7 +110,7 @@ impl Drop for SegmentServer {
 
 pub(crate) struct Client {
     _lock: std::fs::File,
-    addr: SocketAddr,
+    addr: Mutex<SocketAddr>,
     disk: Disk,
     cache: Mutex<Cache<Hash, Vec<u8>>>,
     online: AtomicBool,
@@ -122,16 +122,26 @@ impl Client {
         if !addr.ip().is_loopback() {
             return Err("only loopback addresses supported".into());
         }
-        let disk = Disk::open(path)?;
+        let mut disk = Disk::open(path)?;
+        // Peer caches contain only loose blocks. Never enumerate them on a miss.
+        disk.packs = false;
         let lock = disk.claim("peer")?;
         Ok(Self {
             _lock: lock,
-            addr,
+            addr: Mutex::new(addr),
             disk,
             cache: Mutex::new(Cache::new(bytes)),
             online: AtomicBool::new(true),
             fetches: AtomicUsize::new(0),
         })
+    }
+    pub(crate) fn reconnect(&self, addr: SocketAddr) -> Result<()> {
+        if !addr.ip().is_loopback() {
+            return Err("only loopback addresses supported".into());
+        }
+        *self.addr.lock().unwrap() = addr;
+        self.set_online(true);
+        Ok(())
     }
     pub(crate) fn online(&self) -> bool {
         self.online.load(Ordering::Acquire)
@@ -156,7 +166,7 @@ impl Client {
         if !self.online() {
             return Err("offline peer missing segment".into());
         }
-        let mut stream = TcpStream::connect_timeout(&self.addr, TIMEOUT)?;
+        let mut stream = TcpStream::connect_timeout(&self.addr.lock().unwrap(), TIMEOUT)?;
         configure(&stream)?;
         let mut request = [0; 33];
         if let Some(hash) = key {

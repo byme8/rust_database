@@ -4,9 +4,13 @@ use crate::{MAX_RECORD, Result};
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
 use std::path::Path;
 
+mod metadata;
+use metadata::{DELETED, Schema};
+mod changes;
 mod export;
 #[cfg(test)]
 mod integrity;
+mod pages;
 mod relations;
 
 const LOG: TableDefinition<u64, u64> = TableDefinition::new("index_v1_commits");
@@ -42,6 +46,7 @@ impl Tables {
 }
 
 pub(crate) struct Mutation {
+    pub delete: bool,
     pub name: &'static str,
     pub id: u64,
     pub group: u64,
@@ -69,24 +74,21 @@ fn location(
 }
 
 impl IndexStore {
-    pub(crate) fn open(
-        path: impl AsRef<Path>,
-        cache_bytes: usize,
-        names: impl Iterator<Item = &'static str>,
-    ) -> Result<Self> {
+    pub(crate) fn open(path: impl AsRef<Path>, cache_bytes: usize, schema: Schema) -> Result<Self> {
         let db = Database::builder()
             .set_cache_size(cache_bytes)
             .create(path)?;
-        Self::prepare(db, names)
+        Self::prepare_schema(db, schema)
     }
 
-    pub(crate) fn prepare(db: Database, names: impl Iterator<Item = &'static str>) -> Result<Self> {
+    pub(crate) fn prepare_schema(db: Database, schema: Schema) -> Result<Self> {
         let tx = db.begin_write()?;
+        metadata::initialize(&tx, &schema)?;
         tx.open_table(LOG)?;
         tx.open_table(CHANGES)?;
         tx.open_table(export::LINKS)?;
         relations::initialize(&tx)?;
-        for name in std::iter::once("").chain(names) {
+        for name in std::iter::once("").chain(schema.keys().map(String::as_str)) {
             let t = Tables::new(name);
             tx.open_table(t.locations())?;
             tx.open_table(t.bodies())?;
@@ -135,6 +137,7 @@ impl IndexStore {
                 name,
                 id,
                 group,
+                delete,
                 expected,
                 body,
                 ..
@@ -152,6 +155,15 @@ impl IndexStore {
                 if old.map(|(_, v)| v) != *expected {
                     return Err("record version conflict".into());
                 }
+                if tx.open_table(DELETED)?.get((*name, *id))?.is_some() {
+                    return Err("deleted identity".into());
+                }
+                if *delete {
+                    tx.open_table(DELETED)?.insert((*name, *id), next)?;
+                    let (g, _) = old.ok_or("missing delete target")?;
+                    tx.open_table(t.edges())?.insert((g, *id, next), false)?;
+                    continue;
+                }
                 let previous = old.map(|(g, _)| g);
                 if previous != Some(*group) {
                     let mut edges = tx.open_table(t.edges())?;
@@ -166,6 +178,7 @@ impl IndexStore {
             }
         }
         relations::apply(&tx, writes, next)?;
+        metadata::finalize(&tx, next)?;
         let mut history = tx.open_table(export::LINKS)?;
         for write in writes {
             let links: Vec<_> = write
@@ -187,6 +200,13 @@ impl IndexStore {
 
     pub(crate) fn locate(&self, name: &str, id: u64, at: u64) -> Result<Option<(u64, u64)>> {
         let tx = self.read_at(at)?;
+        if tx
+            .open_table(DELETED)?
+            .get((name, id))?
+            .is_some_and(|r| r.value() <= at)
+        {
+            return Ok(None);
+        }
         location(&tx.open_table(Tables::new(name).locations())?, id, at)
     }
 
@@ -195,42 +215,5 @@ impl IndexStore {
         let bodies = tx.open_table(Tables::new(name).bodies())?;
         let value = bodies.get((id, version))?.ok_or("missing body version")?;
         Ok(value.value().to_vec())
-    }
-
-    pub(crate) fn page(
-        &self,
-        name: &str,
-        group: u64,
-        at: u64,
-        after: Option<u64>,
-        limit: usize,
-    ) -> Result<Vec<u64>> {
-        let tx = self.read_at(at)?;
-        let edges = tx.open_table(Tables::new(name).edges())?;
-        let mut ids = Vec::new();
-        let mut cursor = after;
-        while ids.len() < limit {
-            // Seek past all versions of the previous ID, including future changes.
-            let start = match cursor {
-                None => 0,
-                Some(u64::MAX) => break,
-                Some(id) => id + 1,
-            };
-            let mut candidates = edges.range((group, start, 0)..=(group, u64::MAX, u64::MAX))?;
-            let Some((key, _)) = candidates.next().transpose()? else {
-                break;
-            };
-            let id = key.value().1;
-            cursor = Some(id);
-            let mut versions = edges.range((group, id, 0)..=(group, id, at))?;
-            if versions
-                .next_back()
-                .transpose()?
-                .is_some_and(|(_, active)| active.value())
-            {
-                ids.push(id);
-            }
-        }
-        Ok(ids)
     }
 }

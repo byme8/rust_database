@@ -66,7 +66,14 @@ fn open(storage: &Storage) -> Result<Database> {
     let db = redb::Database::builder()
         .set_cache_size(1024 * 1024)
         .create_with_backend(storage.clone())?;
-    let store = IndexStore::prepare(db, registry.keys().copied())?;
+    let store = IndexStore::prepare_schema(
+        db,
+        [
+            (Node::NAME.to_owned(), Node::codec_id().to_owned()),
+            (Tag::NAME.to_owned(), Tag::codec_id().to_owned()),
+        ]
+        .into(),
+    )?;
     Ok(Database(Arc::new(store), Arc::new(registry)))
 }
 

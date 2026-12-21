@@ -68,7 +68,7 @@ impl Client {
             return Err("peer offline".into());
         }
         if stream.is_none() {
-            let mut socket = TcpStream::connect_timeout(&self.addr, TIMEOUT)?;
+            let mut socket = TcpStream::connect_timeout(&self.addr.lock().unwrap(), TIMEOUT)?;
             configure(&socket)?;
             let mut request = [0; 33];
             request[0] = 2;
@@ -85,7 +85,7 @@ impl Client {
         if len == 0 {
             return Ok(None);
         }
-        if len > 1024 {
+        if len > crate::segments::MAX_BYTES {
             return Err("oversized revision descriptor".into());
         }
         let mut checksum = [0; 32];

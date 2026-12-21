@@ -2,7 +2,7 @@ use super::{CHANGES, IndexStore, LOG, Tables, head, location, relations::OUTGOIN
 use crate::{
     Database, Result,
     manifest::{Entry, Manifest, optional_head},
-    segments::{Blocks, Disk},
+    segments::{Batch, Disk},
 };
 use redb::ReadableTable;
 use redb::{ReadableDatabase, TableDefinition};
@@ -40,7 +40,9 @@ impl IndexStore {
         let mut manifest = existing.unwrap_or(Manifest {
             history: None,
             identity,
-            format: 1,
+            format: 2,
+            commit_micros: None,
+            schema: self.schema()?,
             revision: 0,
             indexed: 0,
             base: None,
@@ -51,9 +53,13 @@ impl IndexStore {
         if manifest.identity != identity || manifest.revision > end {
             return Err("foreign or newer publication".into());
         }
+        let mut batch = Batch::new(&disk);
+        let mut sorted = std::collections::BTreeMap::new();
         if manifest.revision < end {
             let changes = tx.open_table(CHANGES)?;
+            let times = tx.open_table(super::metadata::TIMES)?;
             let outgoing = tx.open_multimap_table(OUTGOING)?;
+            let deleted = tx.open_table(super::DELETED)?;
             let history = tx.open_table(LINKS)?;
             let mut active = manifest.revision;
             for item in changes.range((manifest.revision + 1, "", 0)..)? {
@@ -64,11 +70,22 @@ impl IndexStore {
                         return Err("change log gap".into());
                     }
                     manifest.revision = active;
+                    manifest.commit_micros = times.get(active)?.map(|v| v.value());
                     if active - manifest.indexed >= 128 {
-                        manifest.fold(&disk)?;
+                        manifest.fold(&batch)?;
                     }
-                    manifest.archive(&disk)?;
+                    batch.retain_roots([manifest.base, manifest.recent, manifest.history])?;
+                    manifest.archive(&batch)?;
                     active = revision;
+                }
+                if let Some(del) = deleted.get((name, id))? {
+                    if bootstrap {
+                        continue;
+                    }
+                    if del.value() == revision {
+                        manifest.delete(&batch, name, id)?;
+                        continue;
+                    }
                 }
                 let tables = Tables::new(name);
                 let (group, version) = location(
@@ -81,7 +98,7 @@ impl IndexStore {
                 if version != revision {
                     continue;
                 }
-                let body = disk.put(
+                let body = batch.body(
                     tx.open_table(tables.bodies())?
                         .get((id, version))?
                         .ok_or("missing body")?
@@ -101,26 +118,45 @@ impl IndexStore {
                     }
                     links
                 };
-                manifest.change(
-                    &disk,
-                    name,
-                    id,
-                    Entry {
-                        group,
-                        version,
-                        body,
-                        links,
-                    },
-                )?;
+                let entry = Entry {
+                    group,
+                    version,
+                    body,
+                    links,
+                };
+                if bootstrap && manifest.recent.is_none() {
+                    for k in entry.memberships(name, id)? {
+                        sorted.insert(k, vec![1]);
+                    }
+                    sorted.insert(
+                        crate::manifest::primary(name, id)?,
+                        bincode::serialize(&entry)?,
+                    );
+                    if sorted.len() >= 65536 {
+                        manifest.recent = crate::tree::build(&batch, std::mem::take(&mut sorted))?;
+                    }
+                } else {
+                    manifest.change(&batch, name, id, entry)?;
+                }
+                if batch.full() {
+                    batch.retain_roots([manifest.base, manifest.recent, manifest.history])?;
+                    batch.flush()?;
+                }
             }
             if !bootstrap && active != end {
                 return Err("incomplete change log".into());
             }
             manifest.revision = end;
+            manifest.commit_micros = times.get(end)?.map(|v| v.value());
+        }
+        if !sorted.is_empty() {
+            manifest.recent = crate::tree::build(&batch, sorted)?;
         }
         if checkpoint || manifest.revision - manifest.indexed >= 128 {
-            manifest.fold(&disk)?;
+            manifest.fold(&batch)?;
         }
+        batch.retain_roots([manifest.base, manifest.recent, manifest.history])?;
+        batch.flush()?;
         disk.publish(&bincode::serialize(&manifest)?)?;
         Ok(end)
     }

@@ -7,6 +7,10 @@ use std::{any::TypeId, collections::HashMap, marker::PhantomData, path::Path, sy
 /// NAME is the durable namespace. Keep it stable across builds and peers.
 pub trait Entity: Sized + 'static {
     const NAME: &'static str;
+    /// Override for a stable codec identifier across Rust type renames.
+    fn codec_id() -> &'static str {
+        std::any::type_name::<Self>()
+    }
     fn links(&self) -> Vec<crate::Link> {
         Vec::new()
     }
@@ -24,13 +28,13 @@ fn registered<T: Entity>(registry: &Registry) -> Result<()> {
 }
 
 pub struct Builder {
-    types: Vec<(&'static str, TypeId)>,
+    types: Vec<(&'static str, TypeId, &'static str)>,
     cache: usize,
 }
 
 impl Builder {
     pub fn collection<T: Entity>(mut self) -> Self {
-        self.types.push((T::NAME, TypeId::of::<T>()));
+        self.types.push((T::NAME, TypeId::of::<T>(), T::codec_id()));
         self
     }
     pub fn cache_bytes(mut self, bytes: usize) -> Self {
@@ -39,12 +43,17 @@ impl Builder {
     }
     pub fn open(self, path: impl AsRef<Path>) -> Result<Database> {
         let mut registry = HashMap::new();
-        for (name, ty) in self.types {
-            if name.trim().is_empty() || registry.insert(name, ty).is_some() {
-                return Err("empty or duplicate collection name".into());
+        let mut schema = std::collections::BTreeMap::new();
+        for (name, ty, codec) in self.types {
+            schema.insert(name.to_owned(), codec.to_owned());
+            if codec.trim().is_empty()
+                || name.trim().is_empty()
+                || registry.insert(name, ty).is_some()
+            {
+                return Err("empty codec or invalid collection name".into());
             }
         }
-        let store = IndexStore::open(path, self.cache, registry.keys().copied())?;
+        let store = IndexStore::open(path, self.cache, schema)?;
         Ok(Database(Arc::new(store), Arc::new(registry)))
     }
 }
@@ -72,6 +81,7 @@ impl Database {
             return Err("record too large".into());
         }
         self.0.commit(&[Mutation {
+            delete: false,
             name,
             id,
             group,
@@ -120,6 +130,10 @@ impl Transaction<'_> {
 
 pub struct Pending<'a, T>(&'a mut Vec<Mutation>, PhantomData<T>);
 impl<T: Entity> Pending<'_, T> {
+    pub fn delete(&mut self, id: crate::Id<T>, expected: u64) -> Result<()> {
+        self.0.push(Mutation::deletion(T::NAME, id.raw(), expected));
+        Ok(())
+    }
     pub fn insert(&mut self, id: u64, group: u64, value: &T) -> Result<()> {
         self.stage(id, group, None, value)
     }
@@ -128,6 +142,7 @@ impl<T: Entity> Pending<'_, T> {
     }
     fn stage(&mut self, id: u64, group: u64, expected: Option<u64>, value: &T) -> Result<()> {
         self.0.push(Mutation {
+            delete: false,
             name: T::NAME,
             id,
             group,
@@ -141,9 +156,14 @@ impl<T: Entity> Pending<'_, T> {
 
 pub struct Collection<'a, T>(&'a Database, PhantomData<T>);
 impl<T: Entity> Collection<'_, T> {
+    pub fn delete(&self, id: crate::Id<T>, expected: u64) -> Result<u64> {
+        self.0
+            .transaction(|tx| tx.collection::<T>()?.delete(id, expected))
+    }
     /// Allocate an ID in this collection and commit the value atomically.
     pub fn create(&self, group: u64, value: &T) -> Result<crate::Id<T>> {
         let write = Mutation {
+            delete: false,
             name: T::NAME,
             id: 0,
             group,

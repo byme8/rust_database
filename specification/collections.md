@@ -70,8 +70,43 @@ Explicit-key insert remains available for imports and the existing staged batch 
 
 - Each name selects distinct durable location, body and group index trees. The original unnamed byte API keeps its existing tables. Empty and duplicate registered names fail. Lookup by name is read-only and restricted to registered collections.
 - Cache keys include the collection name, even for absent records. All collections in a peer share its eviction budget and visible revision. Reading through a held snapshot cannot mix revisions.
-- A transaction stages typed inserts and conditional updates. Validate each version against the pre-commit state. Reject empty batches and repeated writes to the same collection and ID. Any propagated closure error or commit conflict aborts the batch. Persist all affected keys and indexes in one storage transaction at one new revision.
-- Keep names and encodings stable. Changing a name selects a different namespace. The builder checks Rust types within the current process. It cannot detect a new, incompatible codec registered under an existing name after restart.
+- A transaction stages typed inserts, conditional updates and conditional deletes. Validate each version against the pre-commit state. Reject empty batches and repeated writes to the same collection and ID. Any propagated closure error or commit conflict aborts the batch. Persist all affected keys and indexes in one storage transaction at one new revision.
+- Opening a database requires the stored set of names and codec IDs. The default codec ID is the fully qualified Rust type name. Override `Entity::codec_id` with a stable, versioned string for durable data. A format change under the same ID cannot be detected. A legacy file records names only. Its first successful open adopts the provided codec IDs and builds incoming reference counts from existing outgoing edges.
+
+## Deletion and time travel
+
+```rust
+use rust_database::{Database, Result, discussion::{Author, AuthorKind, Thread}};
+# fn main() -> Result<()> {
+# let path = std::env::temp_dir().join(format!("delete-doc-{}.redb", std::process::id()));
+# {
+let db = Database::builder().collection::<Author>().collection::<Thread>().open(&path)?;
+let creator = db.collection::<Author>()?.create(0, &Author {
+    name: "Sam".into(), kind: AuthorKind::Human,
+})?;
+let thread = db.collection::<Thread>()?.create(1, &Thread {
+    title: "Draft".into(), creator,
+})?;
+let peer = db.peer(1024 * 1024)?;
+let before = peer.snapshot();
+let (version, _) = before.collection::<Thread>()?
+    .get_versioned(thread.raw())?.ok_or("missing thread")?;
+let revision = db.collection::<Thread>()?.delete(thread, version)?;
+peer.sync()?;
+assert!(peer.snapshot().resolve(thread)?.is_none());
+assert!(peer.snapshot_at(before.revision())?.resolve(thread)?.is_some());
+let timestamp = db.commit_micros(revision)?.unwrap();
+let as_of = db.revision_at_micros(timestamp)?.unwrap();
+assert_eq!(as_of, revision);
+# }
+# std::fs::remove_file(path)?;
+# Ok(())
+# }
+```
+
+Deleting a referenced record fails unless the same transaction removes all incoming references. Stage changes through `tx.collection::<T>()?.delete(id, version)?` in any order. The writer retracts group membership and outgoing links at the deletion revision and reserves the ID permanently. Old versions remain readable. Deletion does not erase history from disk.
+
+Commit times are nondecreasing Unix microseconds recorded in the same transaction. A lookup returns the latest revision at or before the requested time, including ties. Revision zero and commits made before timestamp support have no recorded time. Revision numbers give the exact order.
 
 ## Remaining contract
 

@@ -172,6 +172,7 @@ mod manifest;
 mod remote;
 mod segments;
 mod tree;
+pub use remote::RemoteSnapshot as PublishedSnapshot;
 pub use remote::{RemotePeer, RemoteSnapshot};
 pub use segments::SegmentServer;
 mod background;

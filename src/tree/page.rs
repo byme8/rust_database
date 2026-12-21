@@ -1,6 +1,6 @@
 use super::{Blocks, Hash, Result};
 
-const FANOUT: usize = 32;
+pub(super) const FANOUT: usize = 32;
 const TAG: &[u8] = b"RDBT\x01";
 
 pub(super) type Entry = (Vec<u8>, Vec<u8>);

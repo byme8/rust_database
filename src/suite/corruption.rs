@@ -104,7 +104,6 @@ fn damaged_server_blocks_are_never_sent() -> Result<()> {
 }
 
 #[test]
-#[ignore = "BROKEN: a damaged cached HEAD blocks connecting until it is deleted by hand"]
 fn damaged_cached_head_does_not_stop_a_connected_peer() -> Result<()> {
     let _disk = SimulatedDisk::install();
     let files = Scratch::new()?;

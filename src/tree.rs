@@ -152,3 +152,37 @@ impl Scan<'_> {
         Ok(false)
     }
 }
+
+pub(crate) fn children(store: &dyn Blocks, hash: Hash) -> Result<Vec<Hash>> {
+    let page = Page::load(store, hash)?;
+    if page.height == 0 {
+        return Ok(Vec::new());
+    }
+    (0..page.entries.len()).map(|i| page.hash_at(i)).collect()
+}
+
+pub(crate) fn build(
+    store: &dyn Blocks,
+    entries: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+) -> Result<Option<Hash>> {
+    let mut level: Vec<_> = entries.into_iter().collect();
+    let mut height = 0;
+    while !level.is_empty() {
+        let mut parents = Vec::new();
+        for chunk in level.chunks(page::FANOUT) {
+            parents.extend(
+                Page {
+                    height,
+                    entries: chunk.to_vec(),
+                }
+                .persist(store)?,
+            );
+        }
+        if parents.len() == 1 {
+            return Ok(Some(parents[0].1.as_slice().try_into()?));
+        }
+        level = parents;
+        height += 1;
+    }
+    Ok(None)
+}

@@ -30,6 +30,9 @@ impl<K: Eq + Hash + Clone, V: Clone> Cache<K, V> {
         }
     }
 
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&K, &V, usize)> {
+        self.entries.iter().map(|(k, e)| (k, &e.value, e.bytes))
+    }
     pub(crate) fn used(&self) -> usize {
         self.used
     }

@@ -1,4 +1,5 @@
 //! In-process query peers sharing a durable source and independent read caches.
+mod sync;
 use crate::{Result, cache::Cache, index_store::IndexStore};
 use std::{
     path::Path,
@@ -138,10 +139,18 @@ impl Peer {
         if !state.online {
             return Err("peer offline".into());
         }
-        state.revision = state.source.revision()?;
-        Ok(state.revision)
+        state.advance()
     }
 
+    pub fn snapshot_at(&self, revision: u64) -> Result<Snapshot> {
+        if revision > self.0.lock().unwrap().revision {
+            return Err("future revision".into());
+        }
+        Ok(Snapshot {
+            peer: self.clone(),
+            revision,
+        })
+    }
     pub fn set_online(&self, online: bool) {
         self.0.lock().unwrap().online = online;
     }

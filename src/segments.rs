@@ -8,7 +8,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+mod pack;
 mod wire;
+pub(crate) use pack::Batch;
 pub(crate) use wire::Client;
 pub use wire::SegmentServer;
 
@@ -92,11 +94,17 @@ fn replace(path: &Path, data: &[u8]) -> Result<()> {
     result
 }
 
-pub(crate) struct Disk(PathBuf);
+pub(crate) struct Disk {
+    root: PathBuf,
+    packs: bool,
+}
 impl Disk {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         fs::create_dir_all(path.join("blocks"))?;
-        Ok(Self(path.to_owned()))
+        Ok(Self {
+            root: path.to_owned(),
+            packs: true,
+        })
     }
 
     pub(crate) fn claim(&self, role: &str) -> Result<File> {
@@ -104,16 +112,16 @@ impl Disk {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.0.join("store.lock"))?;
+            .open(self.root.join("store.lock"))?;
         lock.try_lock()?;
-        let marker = self.0.join("ROLE");
+        let marker = self.root.join("ROLE");
         if marker.try_exists()? {
             if bounded(&marker, 32)? != role.as_bytes() {
                 return Err("incompatible segment directory role".into());
             }
         } else {
-            if self.0.join("HEAD").try_exists()?
-                || fs::read_dir(self.0.join("blocks"))?.next().is_some()
+            if self.root.join("HEAD").try_exists()?
+                || fs::read_dir(self.root.join("blocks"))?.next().is_some()
             {
                 return Err("refusing to claim existing unmarked segment data".into());
             }
@@ -123,13 +131,13 @@ impl Disk {
     }
 
     fn path(&self, key: Hash) -> PathBuf {
-        self.0
+        self.root
             .join("blocks")
             .join(format!("{:x}", sha2::digest::Output::<Sha256>::from(key)))
     }
 
     pub(crate) fn head(&self) -> Result<Vec<u8>> {
-        let mut head = bounded(&self.0.join("HEAD"), MAX_BYTES + 32)?;
+        let mut head = bounded(&self.root.join("HEAD"), MAX_BYTES + 32)?;
         let n = head.len().checked_sub(32).ok_or("truncated manifest")?;
         check(&head[..n], head[n..].try_into()?)?;
         head.truncate(n);
@@ -142,13 +150,22 @@ impl Disk {
         }
         let mut head = bytes.to_vec();
         head.extend(digest(bytes));
-        replace(&self.0.join("HEAD"), &head)
+        replace(&self.root.join("HEAD"), &head)
     }
 }
 
 impl Blocks for Disk {
     fn get(&self, key: Hash) -> Result<Vec<u8>> {
-        let bytes = bounded(&self.path(key), MAX_BYTES)?;
+        let bytes = match bounded(&self.path(key), MAX_BYTES) {
+            Err(e)
+                if self.packs
+                    && e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return self.packed(key);
+            }
+            other => other?,
+        };
         check(&bytes, key)?;
         Ok(bytes)
     }

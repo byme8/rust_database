@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Manifest {
+    pub schema: std::collections::BTreeMap<String, String>,
     pub format: u32,
+    pub commit_micros: Option<u64>,
     pub identity: u128,
     pub revision: u64,
     pub indexed: u64,
@@ -65,8 +67,13 @@ pub(crate) fn optional_head(result: Result<Vec<u8>>) -> Result<Option<Manifest>>
 
 impl Manifest {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let parsed: Self = bincode::deserialize(bytes)?;
-        if parsed.format != 1 || parsed.indexed > parsed.revision {
+        use bincode::Options;
+        let parsed: Self = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(bytes.len() as u64)
+            .reject_trailing_bytes()
+            .deserialize(bytes)?;
+        if parsed.format != 2 || parsed.indexed > parsed.revision {
             return Err("invalid manifest".into());
         }
         Ok(parsed)
@@ -78,7 +85,9 @@ impl Manifest {
             Some(value) => Some(value),
             None => tree::lookup(blocks, self.base, &k)?,
         };
-        data.map(|v| Ok(bincode::deserialize(&v)?)).transpose()
+        data.filter(|v| !v.is_empty())
+            .map(|v| Ok(bincode::deserialize(&v)?))
+            .transpose()
     }
 
     pub fn change(&mut self, blocks: &dyn Blocks, name: &str, id: u64, entry: Entry) -> Result<()> {
@@ -104,6 +113,19 @@ impl Manifest {
         Ok(())
     }
 
+    pub fn delete(&mut self, blocks: &dyn Blocks, name: &str, id: u64) -> Result<()> {
+        let old = self
+            .entry(blocks, name, id)?
+            .ok_or("missing published delete target")?;
+        for key in old
+            .memberships(name, id)?
+            .into_iter()
+            .chain([primary(name, id)?])
+        {
+            self.recent = tree::set(blocks, self.recent, &key, Some(&[]))?;
+        }
+        Ok(())
+    }
     pub fn archive(&mut self, disk: &dyn Blocks) -> Result<()> {
         let bytes = bincode::serialize(self)?;
         self.history = tree::set(
@@ -116,7 +138,7 @@ impl Manifest {
     }
 
     pub fn fold(&mut self, blocks: &dyn Blocks) -> Result<()> {
-        if self.base.is_none() {
+        if self.base.is_none() && self.indexed == 0 && self.history.is_none() {
             self.base = self.recent;
         } else {
             let mut cursor = None;
@@ -138,6 +160,19 @@ impl Manifest {
         }
         self.recent = None;
         self.indexed = self.revision;
+        Ok(())
+    }
+}
+
+impl Manifest {
+    pub fn require(&self, name: &str, codec: Option<&str>) -> Result<()> {
+        if name.is_empty() && codec.is_none() {
+            return Ok(());
+        }
+        let stored = self.schema.get(name).ok_or("unknown collection")?;
+        if codec.is_some_and(|c| c != stored) {
+            return Err("incompatible codec".into());
+        }
         Ok(())
     }
 }

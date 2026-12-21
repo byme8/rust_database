@@ -31,9 +31,37 @@ The server accepts unauthenticated, unencrypted reads on loopback. Any local pro
 5. Query execution stays in the peer. Index-only reads merge ordered base and recent entries, applying removals before the limit. A body lookup first resolves the immutable body hash. Reads check RAM, local disk and then the server. Offline misses return errors. The reader verifies checksums and can replace damaged cached blocks when connected.
 6. The RAM LRU budget covers block payloads. Explicit trim_disk_cache removes older downloaded blocks by file modification time and preserves the manifest. This maintenance pass enumerates local cache files. Concurrent downloads can exceed the requested target. The publisher retains old blocks indefinitely. No automatic disk quota or garbage collector is implemented.
 
+## Standalone and offline reads
+
+```rust
+db.publish(&segments)?;
+let view = PublishedSnapshot::open_local(&segments, 16 << 20)?;
+let recent = view.ids(10, None, 25)?;
+let at = view.snapshot_at(view.revision())?;
+assert_eq!(at.commit_micros(), db.commit_micros(view.revision())?);
+```
+
+Local published snapshots and TCP snapshots share one tree reader and history API. Reopen the local snapshot to see newer publications. The writer's `db.peer(...)` still reads redb directly for immediate visibility before publication. Its sync reuses unaffected cached lookups for up to 1,024 changed records. Larger backlogs leave the new index lookups cold.
+
+A peer can start with `RemotePeer::offline(&cache, budget)?` and later call `peer.reconnect(addr)?`. Held snapshots can then fetch missing blocks while staying pinned. A refused or timed-out initial connection can use a valid cached manifest. An online connection can replace a damaged cached HEAD. When that file is unreadable the old identity cannot be verified, so only connect to a trusted source.
+
+## Format and performance
+
+Format 2 stores collection names, codec IDs and commit times. Republish legacy redb data to a fresh directory and use a fresh peer cache. Keep previous publications for any historical snapshots predating the new baseline. There is no automatic conversion of old published history.
+
+The initial build sorts up to 65,536 index entries and constructs pages bottom-up. Larger inputs continue with path updates. The publisher stages immutable blocks in memory, retains roots needed by archived snapshots, and flushes packs at approximately 8 MiB of pending block data. Each pack stores a sorted hash directory followed by block bytes. The publisher syncs packs and their directory before replacing HEAD. Peers still request individual blocks. A cold lookup may search multiple packs, so a cross-pack index and reclamation remain important for long histories.
+
+Run `cargo run --release --example publish_bench` for two rounds of individual durable commits with distinct 100-byte bodies. The benchmark reports commit and publish time separately and counts cumulative bytes under the blocks directory. The [multi-pack test](../tests/packed_history.rs) checks pinned history across flushes. The [contract tests](../tests/contract.rs) exercise schema, retractions, timestamps, cache reuse and reconnection.
+
 ## Verification and remaining work
 
 - [Remote tests](../tests/remote.rs) cover ordered merges, split pages, old roots, checkpoint rollover, cache eviction and wrong-source protection.
 - [Live tests](../tests/live.rs) cover interrupted followers, historical reverse links, a separate reader process, and discussion queries after offline restart.
 - Run `cargo test --release --test history_scale -- --ignored --nocapture` separately. This [workload](../tests/history_scale.rs) writes 10 GiB of logical payload history and can require over 20 GiB of temporary disk. It keeps one 1 MiB record active. Both 1 GiB and 10 GiB checkpoints required zero peer block downloads at open, two for the first ID and record lookup, and zero additional downloads over 100 warm reads. This measures peer demand after checkpoint preparation. It does not establish total memory bounds, startup cost on the writer or performance with a large active index.
-- Production work remains on authentication, transport encryption, remote write submission, schema compatibility checks, batching publication I/O, disk retention, full mirrors and fault injection during publication. The recent index is an immutable disk tree with a bounded reader cache. Reactive query deltas remain separate future work.
+- Production work remains on authentication, transport encryption, remote write submission, schema migrations, cross-pack lookup, disk retention and full mirrors. The recent index is an immutable disk tree with a bounded reader cache. Reactive query deltas remain separate future work.
+
+### Local release observations
+
+On the same Mac, the initial 500-record publication took 28.734 s before batching and 30.9 ms with packs. The next 100 records took 6.646 s and 53.1 ms respectively. The initial block directory went from 2,915 files totaling 2,653,488 bytes to one 131,007-byte pack. The second pack brought the cumulative size to 817,780 bytes, including intermediate snapshot history. These are individual runs. Committing the first 500 records individually still took 2.19 s with the new publisher.
+
+The separate 10 GiB history run opened a peer in 19.9 ms, fetched the group and its only active 1 MiB record in 36.0 ms and averaged 20.8 µs per warm read. Opening fetched zero blocks, the cold lookup fetched two and 100 warm reads fetched no more. This fixture repeatedly updates one record. It exercises long history with a small active set and does not measure a 10 GiB active index.

@@ -93,10 +93,22 @@ pub(super) fn verify(db: &Database, path: &Path) -> Result<Report> {
         verify_manifest(db, &blocks, &old)?;
     }
     let reachable = blocks.seen.lock().unwrap().len();
+    use std::io::Read;
+    let mut stored = 0;
+    for file in std::fs::read_dir(path.join("blocks"))? {
+        let file = file?.path();
+        if file.extension().is_some_and(|ext| ext == "pack") {
+            let mut count = [0; 4];
+            std::fs::File::open(file)?.read_exact(&mut count)?;
+            stored += u32::from_be_bytes(count) as usize;
+        } else {
+            stored += 1;
+        }
+    }
     Ok(Report {
         revision: head.revision,
         reachable,
         base_tombstones,
-        stored: std::fs::read_dir(path.join("blocks"))?.count(),
+        stored,
     })
 }

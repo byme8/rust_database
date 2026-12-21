@@ -90,7 +90,6 @@ fn failed_later_publication_keeps_a_valid_head() -> Result<()> {
 
 // TEST_POINT: Disk::put skips a block whose directory entry was never synced.
 #[test]
-#[ignore = "BROKEN: a retry can publish a HEAD whose last block is not durable"]
 fn publication_retried_after_a_failed_sync_survives_power_loss() -> Result<()> {
     let disk = SimulatedDisk::install();
     let files = Scratch::new()?;
@@ -150,7 +149,6 @@ fn interrupted_peer_cache_never_serves_wrong_data() -> Result<()> {
 }
 
 #[test]
-#[ignore = "BROKEN: the first fold keeps removed index entries in the base"]
 fn first_checkpoint_after_an_empty_one_drops_removed_entries() -> Result<()> {
     let _disk = SimulatedDisk::install();
     let files = Scratch::new()?;
@@ -165,7 +163,6 @@ fn first_checkpoint_after_an_empty_one_drops_removed_entries() -> Result<()> {
 }
 
 #[test]
-#[ignore = "BROKEN: the first publication leaves most stored blocks unreachable"]
 fn first_publication_stores_only_reachable_blocks() -> Result<()> {
     let _disk = SimulatedDisk::install();
     let files = Scratch::new()?;
@@ -175,7 +172,7 @@ fn first_publication_stores_only_reachable_blocks() -> Result<()> {
     db.checkpoint(&path)?;
     let report = published::verify(&db, &path)?;
     assert!(
-        report.stored <= report.reachable * 2,
+        report.stored == report.reachable,
         "{} blocks stored, {} reachable",
         report.stored,
         report.reachable

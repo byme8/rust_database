@@ -1,6 +1,6 @@
 use crate::{
     Entity, Id, Record, Result,
-    manifest::{self, Manifest, optional_head},
+    manifest::{self, Manifest},
     segments::{Blocks, Client},
     tree,
 };
@@ -19,7 +19,7 @@ pub struct RemotePeer {
 }
 
 fn check(old: &Manifest, new: &Manifest) -> Result<()> {
-    if new.identity != old.identity || new.revision < old.revision {
+    if new.schema != old.schema || new.identity != old.identity || new.revision < old.revision {
         return Err("foreign or older database manifest".into());
     }
     Ok(())
@@ -28,9 +28,23 @@ fn check(old: &Manifest, new: &Manifest) -> Result<()> {
 impl RemotePeer {
     pub fn connect(addr: SocketAddr, path: &Path, bytes: usize) -> Result<Self> {
         let client = Client::open(addr, path, bytes)?;
-        let data = client.head()?;
+        let data = match client.head() {
+            Ok(bytes) => bytes,
+            Err(err)
+                if err.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+                    )
+                }) =>
+            {
+                client.cached_head()?
+            }
+            Err(err) => return Err(err),
+        };
         let next = Manifest::decode(&data)?;
-        if let Some(old) = optional_head(client.cached_head())? {
+        if let Ok(cached) = client.cached_head() {
+            let old = Manifest::decode(&cached)?;
             check(&old, &next)?;
         }
         client.save_head(&data)?;
@@ -58,27 +72,13 @@ impl RemotePeer {
     }
     /// Resolve a published commit without replaying all intervening revisions.
     pub fn snapshot_at(&self, revision: u64) -> Result<RemoteSnapshot> {
-        let mut view = self.snapshot();
-        if revision == view.revision() {
-            return Ok(view);
-        }
-        if revision > view.revision() {
-            return Err("future revision".into());
-        }
-        let bytes = tree::lookup(
-            &*self.client,
-            view.manifest.history,
-            &revision.to_be_bytes(),
-        )?
-        .ok_or("revision predates publication")?;
-        let historic = Manifest::decode(&bytes)?;
-        if historic.identity != view.manifest.identity || historic.revision != revision {
-            return Err("invalid history entry".into());
-        }
-        view.manifest = historic;
-        Ok(view)
+        self.snapshot().snapshot_at(revision)
     }
 
+    pub fn reconnect(&self, addr: SocketAddr) -> Result<u64> {
+        self.client.reconnect(addr)?;
+        self.sync().inspect_err(|_| self.set_online(false))
+    }
     pub fn set_online(&self, value: bool) {
         self.client.set_online(value)
     }
@@ -119,10 +119,35 @@ impl RemotePeer {
 
 #[derive(Clone)]
 pub struct RemoteSnapshot {
-    client: Arc<Client>,
+    client: Arc<dyn Blocks>,
     manifest: Manifest,
 }
 impl RemoteSnapshot {
+    pub fn snapshot_at(&self, revision: u64) -> Result<Self> {
+        let mut view = self.clone();
+        if revision == view.revision() {
+            return Ok(view);
+        }
+        if revision > view.revision() {
+            return Err("future revision".into());
+        }
+        let bytes = tree::lookup(
+            &*self.client,
+            view.manifest.history,
+            &revision.to_be_bytes(),
+        )?
+        .ok_or("revision predates publication")?;
+        let historic = Manifest::decode(&bytes)?;
+        if historic.identity != view.manifest.identity
+            || historic.revision != revision
+            || historic.schema != view.manifest.schema
+        {
+            return Err("invalid history entry".into());
+        }
+        view.manifest = historic;
+        Ok(view)
+    }
+
     pub fn revision(&self) -> u64 {
         self.manifest.revision
     }
@@ -134,6 +159,7 @@ impl RemoteSnapshot {
         self.get_raw("", id)
     }
     pub fn get_raw(&self, name: &str, id: u64) -> Result<Option<Record>> {
+        self.manifest.require(name, None)?;
         let Some(entry) = self.manifest.entry(&*self.client, name, id)? else {
             return Ok(None);
         };
@@ -147,6 +173,7 @@ impl RemoteSnapshot {
     }
 
     pub fn resolve<T: Entity>(&self, id: Id<T>) -> Result<Option<T>> {
+        self.manifest.require(T::NAME, Some(T::codec_id()))?;
         self.get_raw(T::NAME, id.raw())?
             .map(|r| T::decode(&r.body))
             .transpose()
@@ -162,6 +189,7 @@ impl RemoteSnapshot {
         after: Option<u64>,
         limit: usize,
     ) -> Result<Vec<u64>> {
+        self.manifest.require(name, None)?;
         self.merge(&manifest::group(name, group)?, after, limit)
     }
     pub fn related<S: Entity, T: Entity>(
@@ -171,6 +199,8 @@ impl RemoteSnapshot {
         after: Option<u64>,
         limit: usize,
     ) -> Result<Vec<Id<S>>> {
+        self.manifest.require(S::NAME, Some(S::codec_id()))?;
+        self.manifest.require(T::NAME, Some(T::codec_id()))?;
         let prefix = manifest::relation(S::NAME, field, T::NAME, target.raw())?;
         Ok(self
             .merge(&prefix, after, limit)?
@@ -215,3 +245,5 @@ impl RemoteSnapshot {
         Ok(ids)
     }
 }
+
+mod local;

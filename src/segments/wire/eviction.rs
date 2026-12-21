@@ -8,7 +8,7 @@ impl Client {
     pub(crate) fn trim(&self, budget: u64) -> Result<u64> {
         let mut total = 0u64;
         let mut files = Vec::new();
-        for entry in fs::read_dir(self.disk.0.join("blocks"))? {
+        for entry in fs::read_dir(self.disk.root.join("blocks"))? {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
