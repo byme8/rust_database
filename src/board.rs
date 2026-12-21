@@ -1,5 +1,5 @@
 use crate::{
-    Database, Entity, Id, Peer, Result, Snapshot,
+    Database, Entity, Id, Peer, RemoteSnapshot, ReplicationWorker, Result, Snapshot,
     discussion::{Author, AuthorKind, LinkKind, Message, Thread, ThreadLink},
 };
 use std::path::Path;
@@ -23,7 +23,15 @@ impl Discussions {
     }
 
     pub fn view(&self) -> BoardView {
-        BoardView(self.peer.snapshot())
+        BoardView(View::Local(self.peer.snapshot()))
+    }
+
+    pub fn publish_in_background(
+        &self,
+        path: impl AsRef<Path>,
+        interval: std::time::Duration,
+    ) -> Result<ReplicationWorker> {
+        self.db.publish_in_background(path, interval)
     }
 
     fn add<T: Entity>(&self, value: T) -> Result<Id<T>> {
@@ -76,7 +84,46 @@ impl Discussions {
 }
 
 #[derive(Clone)]
-pub struct BoardView(Snapshot);
+pub struct BoardView(View);
+
+#[derive(Clone)]
+enum View {
+    Local(Snapshot),
+    Remote(RemoteSnapshot),
+}
+
+impl From<RemoteSnapshot> for BoardView {
+    fn from(snapshot: RemoteSnapshot) -> Self {
+        Self(View::Remote(snapshot))
+    }
+}
+
+impl View {
+    fn revision(&self) -> u64 {
+        match self {
+            Self::Local(v) => v.revision(),
+            Self::Remote(v) => v.revision(),
+        }
+    }
+    fn resolve<T: Entity>(&self, id: Id<T>) -> Result<Option<T>> {
+        match self {
+            Self::Local(v) => v.resolve(id),
+            Self::Remote(v) => v.resolve(id),
+        }
+    }
+    fn related<S: Entity, T: Entity>(
+        &self,
+        field: &'static str,
+        target: Id<T>,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<Id<S>>> {
+        match self {
+            Self::Local(v) => v.related(field, target, after, limit),
+            Self::Remote(v) => v.related(field, target, after, limit),
+        }
+    }
+}
 
 impl BoardView {
     pub fn revision(&self) -> u64 {

@@ -168,3 +168,13 @@ mod reference;
 pub use reference::{Id, Link};
 mod board;
 pub mod discussion;
+mod manifest;
+mod remote;
+mod segments;
+mod tree;
+pub use remote::{RemotePeer, RemoteSnapshot};
+pub use segments::SegmentServer;
+mod background;
+pub use background::ReplicationWorker;
+#[cfg(test)]
+mod suite;

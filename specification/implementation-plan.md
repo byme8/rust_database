@@ -15,16 +15,16 @@ Use independent peer caches over one in-process durable source. Publication cons
 
 ## Current status
 
-The [discussion example](discussions.md) uses typed IDs, atomic target checks and versioned reverse indexes. Derived schemas and remote peers remain pending.
+The [discussion example](discussions.md) uses typed IDs, atomic target checks and versioned reverse indexes. It also runs against [remote snapshots](remote-peers.md). Derived schemas remain pending.
 
 [Typed collections](collections.md) and conditional multi-collection batches are implemented ahead of the remaining schema work. The numeric API remains available for the unnamed collection.
 
-The first increment passes the [peer acceptance suite](../tests/peer.rs). The source stores immutable body versions and versioned group membership changes. A peer caches 64-ID pages keyed by group, revision and exclusive cursor, plus record locations and immutable bodies. The peer mutex serializes cache misses. A group scan can still visit historical IDs that have left it. Future segment trees must bound that cost and allow concurrent independent reads. There is no automatic commit feed or disk-backed peer cache yet.
+The first increment passes the [peer acceptance suite](../tests/peer.rs). The source stores immutable body versions and versioned group membership changes. A peer caches 64-ID pages keyed by group, revision and exclusive cursor, plus record locations and immutable bodies. The peer mutex serializes cache misses. A group scan can still visit historical IDs that have left it. Future segment trees must bound that cost and allow concurrent independent reads. RemotePeer uses a separate persistent block cache and ordered TCP feed.
 
 ## Subsequent increments in dependency order
 
-1. **Immutable segment transport.** Extract a source interface, immutable segment IDs, manifest roots and a persistent local peer cache. Test cold, warm, evicted and disconnected reads across process restarts. Require reuse of unchanged pages across revisions.
-2. **Recent commits and indexing.** Stream ordered changes over a pinned manifest, merge additions and removals before pagination, spill under pressure and atomically advance roots. Run the paused-indexer scenario in the [test plan](integration-tests.md).
+1. **Immutable segment transport.** The local TCP prototype is implemented. Extend its cache maintenance and authenticated transport before deployment.
+2. **Recent commits and indexing.** The publisher streams ordered manifests and folds the recent tree into the base. Reduce write amplification and verify recovery during interrupted publication. Run the paused-indexer scenario in the [test plan](integration-tests.md).
 3. **Typed transactions.** Add typed IDs, schema, references, constraints and atomic batches. Replace the numeric task fixture with the [application example](application-api.md). Keep the lower-level tests.
 4. **Connected applications.** Implement subscriptions, authenticated transport, request deduplication and full offline mirrors. Run separate desktop and API processes against one writer.
 5. **Release verification.** Test migration, fault injection, crash recovery and the 1 GiB and 10 GiB history workloads from the [specification](README.md).

@@ -49,7 +49,7 @@ Large bodies live separately. Index leaves contain IDs and version references, w
 - Cap the recent index independently of the segment cache. Spill sorted changes to local disk when indexing falls behind. If disk space runs out, stop advancing and report lag. Keep the last valid view readable.
 - Retain immutable roots and segments required by live snapshots and checkpoints. Reclaim unreachable storage only after those readers are safe. Preserve historical entity versions independently of old physical roots.
 - A **connected peer** stores the manifest, recent changes and requested segments locally. Offline cache misses return MissingSegment, never an empty result. A **full mirror** downloads and verifies all segments for a revision before advertising complete offline coverage. Standalone storage is complete by construction. Both use bounded RAM.
-- The current redb prototype implements local version seeks and ordered full replay. It does not implement shared immutable trees, a recent overlay or remote segment reads. Introduce a segment store with local-file and remote implementations, then test both through the same peer API.
+- The [remote peer prototype](remote-peers.md) implements immutable base and recent trees, snapshot history, local disk caching and loopback transport. The original in-process Peer API remains separate.
 
 ## Required integration tests
 

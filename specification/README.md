@@ -4,6 +4,10 @@
 
 ## Start here
 
+- [Thread browser and benchmarks](../demo/README.md) covers the native GPUI demo, fixture generation and measured inbox queries.
+
+- [Remote peer prototype](remote-peers.md) explains live publication, historical snapshots, offline reads and current limitations.
+
 - [Discussion history](discussions.md) shows the working author, message, reply and thread-link APIs.
 
 - [Collections](collections.md) defines durable namespaces, typed access and atomic cross-collection writes.

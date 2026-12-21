@@ -4,6 +4,9 @@ use crate::{MAX_RECORD, Result};
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
 use std::path::Path;
 
+mod export;
+#[cfg(test)]
+mod integrity;
 mod relations;
 
 const LOG: TableDefinition<u64, u64> = TableDefinition::new("index_v1_commits");
@@ -74,9 +77,14 @@ impl IndexStore {
         let db = Database::builder()
             .set_cache_size(cache_bytes)
             .create(path)?;
+        Self::prepare(db, names)
+    }
+
+    pub(crate) fn prepare(db: Database, names: impl Iterator<Item = &'static str>) -> Result<Self> {
         let tx = db.begin_write()?;
         tx.open_table(LOG)?;
         tx.open_table(CHANGES)?;
+        tx.open_table(export::LINKS)?;
         relations::initialize(&tx)?;
         for name in std::iter::once("").chain(names) {
             let t = Tables::new(name);
@@ -158,6 +166,19 @@ impl IndexStore {
             }
         }
         relations::apply(&tx, writes, next)?;
+        let mut history = tx.open_table(export::LINKS)?;
+        for write in writes {
+            let links: Vec<_> = write
+                .links
+                .iter()
+                .map(|l| (l.field, l.target, l.id))
+                .collect();
+            history.insert(
+                (next, write.name, write.id),
+                bincode::serialize(&links)?.as_slice(),
+            )?;
+        }
+        drop(history);
         // Keep the original revision directory. CHANGES lists every member of a commit.
         tx.open_table(LOG)?.insert(next, first.id)?;
         tx.commit()?;

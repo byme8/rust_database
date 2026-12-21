@@ -14,3 +14,5 @@
 .env.*
 !.env.example
 .DS_Store
+/demo/target/
+/demo/workload/target/

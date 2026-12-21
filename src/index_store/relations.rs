@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 type Outgoing<'a> = (&'a str, &'a str, u64);
 type ReverseKey<'a> = (&'a str, &'a str, &'a str, u64, u64, u64);
-const OUTGOING: MultimapTableDefinition<(&str, u64), Outgoing<'_>> =
+pub(super) const OUTGOING: MultimapTableDefinition<(&str, u64), Outgoing<'_>> =
     MultimapTableDefinition::new("index_v3_outgoing");
 const REVERSE: TableDefinition<ReverseKey<'_>, bool> = TableDefinition::new("index_v3_reverse");
 

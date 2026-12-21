@@ -1,0 +1,10 @@
+[package]
+name = "thread-workload"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+rust_database = { path = "../.." }
+serde = { version = "1", features = ["derive"] }
+bincode = "1"
