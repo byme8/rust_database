@@ -15,10 +15,10 @@ fn run(path: std::path::PathBuf) -> Result<()> {
     let agent = db.add_author("Reviewer", AuthorKind::Agent)?;
     let system = db.add_author("CI", AuthorKind::System)?;
 
-    let design = db.start("Release plan", alex)?;
+    let (design, question) =
+        db.start_with_message("Release plan", alex, "Which checks are left?")?;
     let checks = db.start("Release checks", agent)?;
     db.link(design, checks, LinkKind::DependsOn)?;
-    let question = db.post(design, alex, None, "Which checks are left?")?;
     let before = db.view();
     db.post(design, agent, Some(question), "Waiting for CI.")?;
     db.post(checks, system, None, "All tests passed.")?;

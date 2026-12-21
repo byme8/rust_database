@@ -1,6 +1,6 @@
 use crate::{
     Database, Record, Result, Snapshot,
-    index_store::{IndexStore, Mutation},
+    index_store::{Batch, IndexStore, Mutation},
 };
 use std::{any::TypeId, collections::HashMap, marker::PhantomData, path::Path, sync::Arc};
 
@@ -95,13 +95,22 @@ impl Database {
         &self,
         build: impl FnOnce(&mut Transaction<'_>) -> Result<()>,
     ) -> Result<u64> {
+        self.transaction_with(build).map(|(revision, ())| revision)
+    }
+
+    /// Return the revision and closure result only after a successful commit.
+    /// The first staged create holds the writer until the closure finishes.
+    pub fn transaction_with<R>(
+        &self,
+        build: impl FnOnce(&mut Transaction<'_>) -> Result<R>,
+    ) -> Result<(u64, R)> {
         let mut tx = Transaction {
             registry: &self.1,
-            writes: vec![],
+            batch: Batch::new(self.0.clone()),
         };
-        build(&mut tx)?;
-        self.validate(&tx.writes)?;
-        self.0.commit(&tx.writes)
+        let result = build(&mut tx)?;
+        self.validate(&tx.batch.writes)?;
+        Ok((tx.batch.commit()?, result))
     }
 
     fn validate(&self, writes: &[Mutation]) -> Result<()> {
@@ -118,18 +127,32 @@ impl Database {
 
 pub struct Transaction<'a> {
     registry: &'a Registry,
-    writes: Vec<Mutation>,
+    batch: Batch,
 }
 
 impl Transaction<'_> {
     pub fn collection<T: Entity>(&mut self) -> Result<Pending<'_, T>> {
         registered::<T>(self.registry)?;
-        Ok(Pending(&mut self.writes, PhantomData))
+        Ok(Pending(&mut self.batch, PhantomData))
     }
 }
 
-pub struct Pending<'a, T>(&'a mut Vec<Mutation>, PhantomData<T>);
+pub struct Pending<'a, T>(&'a mut Batch, PhantomData<T>);
 impl<T: Entity> Pending<'_, T> {
+    /// The returned ID can be referenced by subsequent writes in this batch.
+    pub fn create(&mut self, group: u64, value: &T) -> Result<crate::Id<T>> {
+        self.0
+            .create(Mutation {
+                delete: false,
+                name: T::NAME,
+                id: 0,
+                group,
+                expected: None,
+                body: value.encode()?,
+                links: value.links(),
+            })
+            .map(crate::Id::new)
+    }
     pub fn delete(&mut self, id: crate::Id<T>, expected: u64) -> Result<()> {
         self.0.push(Mutation::deletion(T::NAME, id.raw(), expected));
         Ok(())
@@ -162,17 +185,9 @@ impl<T: Entity> Collection<'_, T> {
     }
     /// Allocate an ID in this collection and commit the value atomically.
     pub fn create(&self, group: u64, value: &T) -> Result<crate::Id<T>> {
-        let write = Mutation {
-            delete: false,
-            name: T::NAME,
-            id: 0,
-            group,
-            expected: None,
-            body: value.encode()?,
-            links: value.links(),
-        };
-        self.0.validate(std::slice::from_ref(&write))?;
-        self.0.0.create(write).map(crate::Id::new)
+        self.0
+            .transaction_with(|tx| tx.collection::<T>()?.create(group, value))
+            .map(|(_, id)| id)
     }
 
     /// Explicit-key insert for imports or restoring existing identities.

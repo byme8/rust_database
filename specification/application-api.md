@@ -80,7 +80,7 @@ let (owner, board, task_id) = created.ids;
 db.wait_until_applied(created.revision, Duration::from_secs(5)).await?;
 ```
 
-In this proposed batch API the closure uses transaction-local references. The writer assigns durable IDs and returns their mapping after commit. The writer validates it as a unit. A duplicate email rejects all three inserts. A wait timeout means the peer has not confirmed visibility yet. Do not submit a new insert because of that timeout.
+The proposed API above uses transaction-local references. The implemented [transaction_with API](collections.md#database-assigned-identities) assigns typed IDs inside the closure and returns its result after commit. The writer validates it as a unit. A duplicate email rejects all three inserts. A wait timeout means the peer has not confirmed visibility yet. Do not submit a new insert because of that timeout.
 
 ## Follow relationships in a consistent view
 

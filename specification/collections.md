@@ -64,7 +64,43 @@ assert_eq!(raw.body, b"Alex");
 
 Use `let id = db.collection::<User>()?.create(1, &user)?;` for a new record in group 1. The authoritative writer seeks the greatest historical ID for that collection and allocates the next number under the same write lock as the commit. The first generated ID is 1. Failed writes publish nothing. Overflow fails without wrapping. IDs are scoped to the collection, so different entity types may share the same number. Revisions remain database-wide.
 
-Explicit-key insert remains available for imports and the existing staged batch API. The example above uses explicit values to demonstrate namespace isolation. The [discussion example](discussions.md) uses generated IDs throughout.
+Use `transaction_with` to return IDs to the application after a successful commit. An ID created inside the closure can be used immediately as a typed reference.
+
+```rust
+use rust_database::{Database, Result, discussion::{Author, AuthorKind, Message, Thread}};
+# fn main() -> Result<()> {
+# let path = std::env::temp_dir().join(format!("batch-doc-{}.redb", std::process::id()));
+# {
+let db = Database::builder()
+    .collection::<Author>()
+    .collection::<Thread>()
+    .collection::<Message>()
+    .open(&path)?;
+let (revision, (topic, opening)) = db.transaction_with(|tx| {
+    let author = tx.collection::<Author>()?.create(0, &Author {
+        name: "Alex".into(), kind: AuthorKind::Human,
+    })?;
+    let topic = tx.collection::<Thread>()?.create(0, &Thread {
+        title: "Release plan".into(), creator: author,
+    })?;
+    let opening = tx.collection::<Message>()?.create(0, &Message {
+        thread: topic, author, reply_to: None, text: "Which checks are left?".into(),
+    })?;
+    Ok((topic, opening))
+})?;
+let view = db.peer(1024 * 1024)?.snapshot_at(revision)?;
+assert_eq!(view.resolve(opening)?.unwrap().thread, topic);
+# }
+# std::fs::remove_file(path)?;
+# Ok(())
+# }
+```
+
+The first staged `create` acquires the writer until commit or abort. Keep the closure short and avoid waiting on any other writer. Nested writes to the same database on that thread return an error while the lock is held. Propagate staging errors with `?`. An aborted batch consumes no IDs. A subsequent batch can reuse those numbers, so keep provisional IDs inside the closure until commit succeeds.
+
+Each collection advances independently, including past explicit IDs staged earlier in the batch. A later explicit insert that collides with an allocated ID rejects the batch. Use `transaction` when the caller only needs the revision.
+
+Explicit-key insert remains available for imports. The example above uses explicit values to demonstrate namespace isolation. The [discussion example](discussions.md) uses generated IDs throughout.
 
 ## Invariants
 

@@ -14,7 +14,7 @@ const ID: TableDefinition<u8, u128> = TableDefinition::new("segment_source_id");
 
 impl IndexStore {
     fn identity(&self) -> Result<u128> {
-        let tx = self.0.begin_write()?;
+        let tx = self.begin_write()?;
         let identity = {
             let mut ids = tx.open_table(ID)?;
             let old = ids.get(0)?.map(|v| v.value());

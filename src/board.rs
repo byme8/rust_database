@@ -54,6 +54,36 @@ impl Discussions {
         })
     }
 
+    /// Make the thread and its opening message visible at the same revision.
+    pub fn start_with_message(
+        &self,
+        title: &str,
+        creator: Id<Author>,
+        text: &str,
+    ) -> Result<(Id<Thread>, Id<Message>)> {
+        let (_, ids) = self.db.transaction_with(|tx| {
+            let thread = tx.collection::<Thread>()?.create(
+                0,
+                &Thread {
+                    title: title.into(),
+                    creator,
+                },
+            )?;
+            let message = tx.collection::<Message>()?.create(
+                0,
+                &Message {
+                    thread,
+                    author: creator,
+                    reply_to: None,
+                    text: text.into(),
+                },
+            )?;
+            Ok((thread, message))
+        })?;
+        self.peer.sync()?;
+        Ok(ids)
+    }
+
     pub fn post(
         &self,
         thread: Id<Thread>,

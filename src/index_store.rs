@@ -4,6 +4,8 @@ use crate::{MAX_RECORD, Result};
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
 use std::path::Path;
 
+mod batch;
+pub(crate) use batch::Batch;
 mod metadata;
 use metadata::{DELETED, Schema};
 mod changes;
@@ -111,20 +113,7 @@ impl IndexStore {
     }
 
     pub(crate) fn commit(&self, writes: &[Mutation]) -> Result<u64> {
-        Self::publish(self.0.begin_write()?, writes)
-    }
-
-    pub(crate) fn create(&self, mut write: Mutation) -> Result<u64> {
-        let tx = self.0.begin_write()?;
-        // The writer lock spans both the high-water lookup and durable publication.
-        let last = {
-            let locations = tx.open_table(Tables::new(write.name).locations())?;
-            locations.last()?.map_or(0, |(key, _)| key.value().0)
-        };
-        write.id = last.checked_add(1).ok_or("collection ID space exhausted")?;
-        let id = write.id;
-        Self::publish(tx, &[write])?;
-        Ok(id)
+        Self::publish(self.begin_write()?, writes)
     }
 
     fn publish(tx: redb::WriteTransaction, writes: &[Mutation]) -> Result<u64> {
