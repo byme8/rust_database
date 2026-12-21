@@ -1,0 +1,211 @@
+use crate::{
+    Database, Record, Result, Snapshot,
+    index_store::{IndexStore, Mutation},
+};
+use std::{any::TypeId, collections::HashMap, marker::PhantomData, path::Path, sync::Arc};
+
+/// NAME is the durable namespace. Keep it stable across builds and peers.
+pub trait Entity: Sized + 'static {
+    const NAME: &'static str;
+    fn links(&self) -> Vec<crate::Link> {
+        Vec::new()
+    }
+    fn encode(&self) -> Result<Vec<u8>>;
+    fn decode(bytes: &[u8]) -> Result<Self>;
+}
+
+pub(crate) type Registry = Arc<HashMap<&'static str, TypeId>>;
+
+fn registered<T: Entity>(registry: &Registry) -> Result<()> {
+    if registry.get(T::NAME) != Some(&TypeId::of::<T>()) {
+        return Err("unregistered entity type".into());
+    }
+    Ok(())
+}
+
+pub struct Builder {
+    types: Vec<(&'static str, TypeId)>,
+    cache: usize,
+}
+
+impl Builder {
+    pub fn collection<T: Entity>(mut self) -> Self {
+        self.types.push((T::NAME, TypeId::of::<T>()));
+        self
+    }
+    pub fn cache_bytes(mut self, bytes: usize) -> Self {
+        self.cache = bytes;
+        self
+    }
+    pub fn open(self, path: impl AsRef<Path>) -> Result<Database> {
+        let mut registry = HashMap::new();
+        for (name, ty) in self.types {
+            if name.trim().is_empty() || registry.insert(name, ty).is_some() {
+                return Err("empty or duplicate collection name".into());
+            }
+        }
+        let store = IndexStore::open(path, self.cache, registry.keys().copied())?;
+        Ok(Database(Arc::new(store), Arc::new(registry)))
+    }
+}
+
+impl Database {
+    pub fn builder() -> Builder {
+        Builder {
+            types: vec![],
+            cache: 32 * 1024 * 1024,
+        }
+    }
+    pub fn collection<T: Entity>(&self) -> Result<Collection<'_, T>> {
+        registered::<T>(&self.1)?;
+        Ok(Collection(self, PhantomData))
+    }
+    pub(crate) fn write(
+        &self,
+        name: &'static str,
+        id: u64,
+        group: u64,
+        expected: Option<u64>,
+        body: &[u8],
+    ) -> Result<u64> {
+        if body.len() > crate::MAX_RECORD {
+            return Err("record too large".into());
+        }
+        self.0.commit(&[Mutation {
+            name,
+            id,
+            group,
+            expected,
+            body: body.to_vec(),
+            links: vec![],
+        }])
+    }
+    /// Stage typed mutations, then validate versions and publish one revision.
+    pub fn transaction(
+        &self,
+        build: impl FnOnce(&mut Transaction<'_>) -> Result<()>,
+    ) -> Result<u64> {
+        let mut tx = Transaction {
+            registry: &self.1,
+            writes: vec![],
+        };
+        build(&mut tx)?;
+        self.validate(&tx.writes)?;
+        self.0.commit(&tx.writes)
+    }
+
+    fn validate(&self, writes: &[Mutation]) -> Result<()> {
+        for write in writes {
+            for link in &write.links {
+                if link.field.trim().is_empty() || !self.1.contains_key(link.target) {
+                    return Err("empty field or unregistered reference target".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Transaction<'a> {
+    registry: &'a Registry,
+    writes: Vec<Mutation>,
+}
+
+impl Transaction<'_> {
+    pub fn collection<T: Entity>(&mut self) -> Result<Pending<'_, T>> {
+        registered::<T>(self.registry)?;
+        Ok(Pending(&mut self.writes, PhantomData))
+    }
+}
+
+pub struct Pending<'a, T>(&'a mut Vec<Mutation>, PhantomData<T>);
+impl<T: Entity> Pending<'_, T> {
+    pub fn insert(&mut self, id: u64, group: u64, value: &T) -> Result<()> {
+        self.stage(id, group, None, value)
+    }
+    pub fn update(&mut self, id: u64, expected: u64, group: u64, value: &T) -> Result<()> {
+        self.stage(id, group, Some(expected), value)
+    }
+    fn stage(&mut self, id: u64, group: u64, expected: Option<u64>, value: &T) -> Result<()> {
+        self.0.push(Mutation {
+            name: T::NAME,
+            id,
+            group,
+            expected,
+            body: value.encode()?,
+            links: value.links(),
+        });
+        Ok(())
+    }
+}
+
+pub struct Collection<'a, T>(&'a Database, PhantomData<T>);
+impl<T: Entity> Collection<'_, T> {
+    /// Allocate an ID in this collection and commit the value atomically.
+    pub fn create(&self, group: u64, value: &T) -> Result<crate::Id<T>> {
+        let write = Mutation {
+            name: T::NAME,
+            id: 0,
+            group,
+            expected: None,
+            body: value.encode()?,
+            links: value.links(),
+        };
+        self.0.validate(std::slice::from_ref(&write))?;
+        self.0.0.create(write).map(crate::Id::new)
+    }
+
+    /// Explicit-key insert for imports or restoring existing identities.
+    pub fn insert(&self, id: u64, group: u64, value: &T) -> Result<u64> {
+        self.0
+            .transaction(|tx| tx.collection::<T>()?.insert(id, group, value))
+    }
+    pub fn update(&self, id: u64, expected: u64, group: u64, value: &T) -> Result<u64> {
+        self.0
+            .transaction(|tx| tx.collection::<T>()?.update(id, expected, group, value))
+    }
+    pub fn get(&self, id: u64) -> Result<Option<T>> {
+        self.0.peer(0)?.snapshot().collection::<T>()?.get(id)
+    }
+}
+
+impl Snapshot {
+    pub fn collection<T: Entity>(&self) -> Result<ReadCollection<'_, T>> {
+        registered::<T>(&self.peer.1)?;
+        Ok(ReadCollection(self, PhantomData))
+    }
+    pub fn collection_by_name(&self, name: &str) -> Result<RawCollection<'_>> {
+        let (&key, _) = self
+            .peer
+            .1
+            .get_key_value(name)
+            .ok_or("unknown collection")?;
+        Ok(RawCollection(self, key))
+    }
+}
+
+pub struct RawCollection<'a>(&'a Snapshot, &'static str);
+impl RawCollection<'_> {
+    pub fn get_raw(&self, id: u64) -> Result<Option<Record>> {
+        self.0.read_record(self.1, id)
+    }
+    pub fn ids(&self, group: u64, after: Option<u64>, limit: usize) -> Result<Vec<u64>> {
+        self.0.read_ids(self.1, group, after, limit)
+    }
+}
+
+pub struct ReadCollection<'a, T>(&'a Snapshot, PhantomData<T>);
+impl<T: Entity> ReadCollection<'_, T> {
+    pub fn get(&self, id: u64) -> Result<Option<T>> {
+        self.get_versioned(id).map(|r| r.map(|(_, value)| value))
+    }
+    pub fn get_versioned(&self, id: u64) -> Result<Option<(u64, T)>> {
+        self.0
+            .read_record(T::NAME, id)?
+            .map(|r| Ok((r.version, T::decode(&r.body)?)))
+            .transpose()
+    }
+    pub fn ids(&self, group: u64, after: Option<u64>, limit: usize) -> Result<Vec<u64>> {
+        self.0.read_ids(T::NAME, group, after, limit)
+    }
+}

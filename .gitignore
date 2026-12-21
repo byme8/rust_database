@@ -1,0 +1,16 @@
+# Cargo build output and local worktrees
+/target/
+/worktrees/
+
+# Local database files
+*.redb
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Local environment and macOS metadata
+.env
+.env.*
+!.env.example
+.DS_Store

@@ -1,0 +1,16 @@
+[package]
+name = "rust_database"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+redb = "3"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
+strip = "symbols"
