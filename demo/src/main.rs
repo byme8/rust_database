@@ -10,7 +10,7 @@ mod render;
 struct Browser {
     inbox: Inbox,
     page: Page,
-    history: Vec<Option<u64>>,
+    history: Vec<Option<thread_workload::Cursor>>,
     all: bool,
     selected: usize,
     timeline: ListState,
@@ -18,10 +18,12 @@ struct Browser {
     trace: Option<usize>,
     timing: String,
     error: Option<String>,
+    draft: Option<Entity<ui_kit_gpui::text_field::TextField>>,
 }
 
 #[derive(Clone, Copy)]
 enum Action {
+    ToggleSettled,
     Filter,
     Next,
     Back,
@@ -47,6 +49,7 @@ impl Browser {
 
             trace: None,
             error: None,
+            draft: None,
             timing: format!(
                 "Open + first page   {:.2} ms",
                 start.elapsed().as_secs_f64() * 1000.
@@ -61,6 +64,7 @@ impl Browser {
 
         let mut list = false;
         match action {
+            Action::ToggleSettled => return self.toggle_settled(),
             Action::Filter => {
                 all = !all;
                 history = vec![None];
@@ -171,7 +175,13 @@ fn main() -> rust_database::Result<()> {
                     }),
                     ..Default::default()
                 },
-                |_, cx| cx.new(|_| board),
+                |_, cx| {
+                    cx.new(|cx| {
+                        let mut board = board;
+                        board.connect(cx);
+                        board
+                    })
+                },
             )
             .unwrap();
             cx.activate(true);
@@ -179,6 +189,7 @@ fn main() -> rust_database::Result<()> {
     Ok(())
 }
 mod conversation;
+mod live;
 
 #[cfg(test)]
 mod tests {

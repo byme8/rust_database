@@ -4,9 +4,11 @@
 
 ## Start here
 
+- [Library guide](../README.md) explains how to use what is implemented today: models, queries, writes, migrations and remote readers.
+
 - [Thread browser and benchmarks](../demo/README.md) covers the native GPUI demo, fixture generation and measured inbox queries.
 
-- [Remote peer prototype](remote-peers.md) explains live publication, historical snapshots, offline reads and current limitations.
+- [Remote peers](remote-peers.md) explains live publication, historical snapshots, offline reads and current limitations.
 
 - [Discussion history](discussions.md) shows the working author, message, reply and thread-link APIs.
 
@@ -14,7 +16,7 @@
 
 - [Implementation plan](implementation-plan.md) lists parallel work and the acceptance criteria for each increment.
 
-- [Rust application examples](application-api.md) follow a task board from schema definition to live updates.
+- [Original API proposal](application-api.md) maps the first design to the API that was built.
 - [Integration test plan](integration-tests.md) separates executable coverage from planned peer behavior.
 - [Datomic-style peer architecture](peer-architecture.md) traces a read and a write through immutable segments, the recent in-memory index and a shared transactor.
 

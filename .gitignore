@@ -4,6 +4,8 @@
 
 # Local database files
 *.redb
+*.redb.lock
+*.db.lock
 *.db
 *.db-wal
 *.db-shm

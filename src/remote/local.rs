@@ -58,8 +58,7 @@ impl RemoteSnapshot {
         after: Option<crate::Id<T>>,
         limit: usize,
     ) -> Result<Vec<crate::Id<T>>> {
-        self.manifest
-            .require(T::NAME, Some(&crate::field::schema::<T>()?))?;
+        self.manifest.require_index::<T>(index)?;
         let prefix = crate::field::prefix::<T>(index, value.as_ref())?;
         Ok(self
             .merge(&prefix, after.map(crate::Id::raw), limit)?

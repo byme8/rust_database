@@ -1,19 +1,19 @@
-use super::{CHANGES, IndexStore, LOG, Tables, head, location, relations::OUTGOING};
+use super::{IndexStore, publication::Publication};
 use crate::{
     Database, Result,
-    manifest::{Entry, Manifest, optional_head},
-    segments::{Batch, Disk},
+    manifest::Manifest,
+    segments::{Compaction, Disk},
 };
-use redb::ReadableTable;
-use redb::{ReadableDatabase, TableDefinition};
-use std::path::Path;
+use redb::{ReadableTable, TableDefinition};
+use std::{fs::File, path::Path, time::Duration};
 
 pub(super) const LINKS: TableDefinition<(u64, &str, u64), &[u8]> =
     TableDefinition::new("segment_link_history");
 const ID: TableDefinition<u8, u128> = TableDefinition::new("segment_source_id");
+const SLICE: Duration = Duration::from_millis(20);
 
 impl IndexStore {
-    fn identity(&self) -> Result<u128> {
+    pub(super) fn identity(&self) -> Result<u128> {
         let tx = self.begin_write()?;
         let identity = {
             let mut ids = tx.open_table(ID)?;
@@ -34,148 +34,9 @@ impl IndexStore {
     fn export(&self, path: &Path, checkpoint: bool) -> Result<u64> {
         let disk = Disk::open(path)?;
         let _lock = disk.claim("publisher")?;
-        let identity = self.identity()?;
-        let existing = optional_head(disk.head())?;
-        let bootstrap = existing.is_none();
-        let mut manifest = existing.unwrap_or(Manifest {
-            history: None,
-            identity,
-            format: 2,
-            commit_micros: None,
-            schema: self.schema()?,
-            revision: 0,
-            indexed: 0,
-            base: None,
-            recent: None,
-        });
-        let tx = self.0.begin_read()?;
-        let end = head(&tx.open_table(LOG)?)?;
-        if manifest.identity != identity || manifest.revision > end {
-            return Err("foreign or newer publication".into());
-        }
-        let mut batch = Batch::new(&disk);
-        let mut sorted = std::collections::BTreeMap::new();
-        if manifest.revision < end {
-            let changes = tx.open_table(CHANGES)?;
-            let times = tx.open_table(super::metadata::TIMES)?;
-            let outgoing = tx.open_multimap_table(OUTGOING)?;
-            let deleted = tx.open_table(super::DELETED)?;
-            let history = tx.open_table(LINKS)?;
-            let values = tx.open_table(super::fields::VALUES)?;
-            let mut active = manifest.revision;
-            for item in changes.range((manifest.revision + 1, "", 0)..)? {
-                let (k, _) = item?;
-                let (revision, name, id) = k.value();
-                if !bootstrap && active != revision {
-                    if revision != active + 1 {
-                        return Err("change log gap".into());
-                    }
-                    manifest.revision = active;
-                    manifest.commit_micros = times.get(active)?.map(|v| v.value());
-                    if active - manifest.indexed >= 128 {
-                        manifest.fold(&batch)?;
-                    }
-                    batch.retain_roots([manifest.base, manifest.recent, manifest.history])?;
-                    manifest.archive(&batch)?;
-                    active = revision;
-                }
-                if let Some(del) = deleted.get((name, id))? {
-                    if bootstrap {
-                        continue;
-                    }
-                    if del.value() == revision {
-                        super::fields::publish(
-                            &values,
-                            (name, id, revision),
-                            false,
-                            &mut manifest,
-                            &batch,
-                            &mut sorted,
-                        )?;
-                        manifest.delete(&batch, name, id)?;
-                        continue;
-                    }
-                }
-                let tables = Tables::new(name);
-                let (group, version) = location(
-                    &tx.open_table(tables.locations())?,
-                    id,
-                    if bootstrap { end } else { revision },
-                )?
-                .ok_or("missing record")?;
-                // Only the final version in this pinned read transaction enters this manifest.
-                if version != revision {
-                    continue;
-                }
-                let body = batch.body(
-                    tx.open_table(tables.bodies())?
-                        .get((id, version))?
-                        .ok_or("missing body")?
-                        .value(),
-                )?;
-                let links = if !bootstrap {
-                    let bytes = history
-                        .get((revision, name, id))?
-                        .ok_or("missing relation history")?;
-                    bincode::deserialize(bytes.value())?
-                } else {
-                    let mut links = Vec::new();
-                    for edge in outgoing.get((name, id))? {
-                        let edge = edge?;
-                        let (field, target, to) = edge.value();
-                        links.push((field.to_owned(), target.to_owned(), to));
-                    }
-                    links
-                };
-                super::fields::publish(
-                    &values,
-                    (name, id, revision),
-                    bootstrap,
-                    &mut manifest,
-                    &batch,
-                    &mut sorted,
-                )?;
-                let entry = Entry {
-                    group,
-                    version,
-                    body,
-                    links,
-                };
-                if bootstrap && manifest.recent.is_none() {
-                    for k in entry.memberships(name, id)? {
-                        sorted.insert(k, vec![1]);
-                    }
-                    sorted.insert(
-                        crate::manifest::primary(name, id)?,
-                        bincode::serialize(&entry)?,
-                    );
-                    if sorted.len() >= 65536 {
-                        manifest.recent = crate::tree::build(&batch, std::mem::take(&mut sorted))?;
-                    }
-                } else {
-                    manifest.change(&batch, name, id, entry)?;
-                }
-                if batch.full() {
-                    batch.retain_roots([manifest.base, manifest.recent, manifest.history])?;
-                    batch.flush()?;
-                }
-            }
-            if !bootstrap && active != end {
-                return Err("incomplete change log".into());
-            }
-            manifest.revision = end;
-            manifest.commit_micros = times.get(end)?.map(|v| v.value());
-        }
-        if !sorted.is_empty() {
-            manifest.recent = crate::tree::build(&batch, sorted)?;
-        }
-        if checkpoint || manifest.revision - manifest.indexed >= 128 {
-            manifest.fold(&batch)?;
-        }
-        batch.retain_roots([manifest.base, manifest.recent, manifest.history])?;
-        batch.flush()?;
-        disk.publish(&bincode::serialize(&manifest)?)?;
-        Ok(end)
+        let mut publication = Publication::begin(self, &disk)?;
+        while publication.step(SLICE)? {}
+        publication.finish(checkpoint)
     }
 }
 
@@ -187,5 +48,31 @@ impl Database {
     /// Merge the recent index into the base and atomically replace HEAD.
     pub fn checkpoint(&self, path: impl AsRef<Path>) -> Result<u64> {
         self.0.export(path.as_ref(), true)
+    }
+
+    pub fn collect_unreachable_packs(&self, path: impl AsRef<Path>) -> Result<usize> {
+        let (disk, _lock, head) = self.0.owned_publication(path.as_ref())?;
+        disk.sweep(&head)
+    }
+
+    pub fn compact_publication(
+        &self,
+        path: impl AsRef<Path>,
+        oldest_revision: u64,
+    ) -> Result<Compaction> {
+        let (disk, _lock, head) = self.0.owned_publication(path.as_ref())?;
+        disk.compact(&head, oldest_revision)
+    }
+}
+
+impl IndexStore {
+    fn owned_publication(&self, path: &Path) -> Result<(Disk, File, Manifest)> {
+        let disk = Disk::published(path)?;
+        let lock = disk.claim("publisher")?;
+        let head = Manifest::decode(&disk.head()?)?;
+        if head.identity != self.identity()? {
+            return Err("foreign publication".into());
+        }
+        Ok((disk, lock, head))
     }
 }

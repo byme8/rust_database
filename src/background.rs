@@ -137,7 +137,7 @@ impl RemotePeer {
         let mut socket = None;
         ReplicationWorker::spawn(self.snapshot().revision(), true, interval, move || {
             let result = peer.receive(&mut socket);
-            if result.is_err() {
+            if result.is_err() && !peer.update_required() {
                 socket = None;
             }
             result

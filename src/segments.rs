@@ -11,8 +11,9 @@ use std::{
 mod pack;
 mod wire;
 pub(crate) use pack::Batch;
-pub(crate) use wire::Client;
+pub use pack::Compaction;
 pub use wire::SegmentServer;
+pub(crate) use wire::{Client, Frame};
 
 pub(crate) type Hash = [u8; 32];
 pub(crate) trait Blocks: Send + Sync {
@@ -96,7 +97,7 @@ fn replace(path: &Path, data: &[u8]) -> Result<()> {
 
 pub(crate) struct Disk {
     root: PathBuf,
-    packs: bool,
+    pub(crate) packs: bool,
 }
 impl Disk {
     pub(crate) fn open(path: &Path) -> Result<Self> {

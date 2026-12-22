@@ -4,6 +4,8 @@ A collection is a durable namespace for one entity type. A group is an indexed v
 
 ## Implemented Rust API
 
+Most applications should use `#[derive(Entity)]` as shown in the [guide](../README.md#define-the-model). This page covers the trait underneath, for custom formats and computed index keys.
+
 Each entity provides a stable name and a codec. The example uses UTF-8 for a single field. Register each collection at open. The order of registration has no effect on storage identity.
 
 ```rust
@@ -107,7 +109,7 @@ Explicit-key insert remains available for imports. The example above uses explic
 - Each name selects distinct durable location, body and group index trees. The original unnamed byte API keeps its existing tables. Empty and duplicate registered names fail. Lookup by name is read-only and restricted to registered collections.
 - Cache keys include the collection name, even for absent records. All collections in a peer share its eviction budget and visible revision. Reading through a held snapshot cannot mix revisions.
 - A transaction stages typed inserts, conditional updates and conditional deletes. Validate each version against the pre-commit state. Reject empty batches and repeated writes to the same collection and ID. Any propagated closure error or commit conflict aborts the batch. Persist all affected keys and indexes in one storage transaction at one new revision.
-- Opening a database requires the stored set of names and codec IDs. The default codec ID is the fully qualified Rust type name. Override `Entity::codec_id` with a stable, versioned string for durable data. A format change under the same ID cannot be detected. A legacy file records names only. Its first successful open adopts the provided codec IDs and builds incoming reference counts from existing outgoing edges.
+- Opening a database requires the stored set of names and codec IDs. The default codec ID is the fully qualified Rust type name. Override `Entity::codec_id` with a stable, versioned string for durable data. A format change under the same ID cannot be detected in a hand-written entity. The derive adds a layout fingerprint to its codec ID and does detect it. List earlier codec IDs in `Entity::PREVIOUS_CODECS` to keep reading them. A legacy file records names only. Its first successful open adopts the provided codec IDs and builds incoming reference counts from existing outgoing edges.
 
 ## Deletion and time travel
 
@@ -190,10 +192,8 @@ Local, published and TCP snapshots expose the same methods. `lookup` returns asc
 
 The writer releases previous claims before checking the final claims. Swaps and reuse after deletion work within one transaction. Duplicate claims abort the entire commit. A pinned snapshot retains its former memberships and owners.
 
-Index names and uniqueness are part of the stored schema. Reordering declarations is safe. Adding or removing an index requires migration and backfill. Changing extractor logic requires a new codec ID and migration because the database cannot compare function bodies. Range queries and automatic backfill remain future work.
+Index names, kinds and definitions are part of the stored schema. Reordering declarations is safe. Adding, removing or redefining an index makes `open` fail until [`open_or_migrate`](migration.md) has rebuilt it. The database cannot compare function bodies, so change the string passed to `Index::defined_by` whenever you change an extractor. The derive does this from the field list.
 
-## Remaining contract
-
-The [discussion API](discussions.md) implements typed IDs and references. Add durable schema versions, migrations, derived codecs and range scans. A relationship key must identify the target collection and ID as well as the source collection and field. Future remote commit messages must carry every affected collection and apply the complete batch before advancing visibility. The legacy Store replication API only handles byte records.
+`Index::ascending`, `Index::descending` and `Index::partitioned` declare ordered indexes, which `Query::range` reads.
 
 See the [collection acceptance tests](../tests/collections.rs) for isolation, offline reads, rollback and reopening with a different registration order.

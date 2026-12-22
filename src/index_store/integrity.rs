@@ -1,6 +1,6 @@
 use super::{CHANGES, IndexStore, LOG, Tables, export::LINKS, relations::OUTGOING};
 use crate::Result;
-use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{ReadableTable, TableDefinition};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Links = Vec<(String, String, u64)>;

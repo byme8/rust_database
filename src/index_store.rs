@@ -1,20 +1,34 @@
 //! Durable versioned indexes. Each read transaction can reconstruct any committed
 //! revision, so snapshots need only retain their revision number.
 use crate::{MAX_RECORD, Result};
-use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
+use lease::{Held, Lease};
+use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 use std::path::Path;
+
+mod beacon;
+mod creation;
+mod lease;
 
 mod batch;
 pub(crate) use batch::Batch;
 mod fields;
+mod ledger;
 mod metadata;
-use metadata::{DELETED, Schema};
+mod migration;
+use crate::schema::Schema;
+use metadata::DELETED;
+pub(crate) use metadata::MIGRATION_REQUIRED;
+pub(crate) use migration::Registration;
 mod changes;
 mod export;
 #[cfg(test)]
 mod integrity;
 mod pages;
+pub(crate) mod publication;
 mod relations;
+pub(crate) mod requests;
+mod slice;
+mod staging;
 
 const LOG: TableDefinition<u64, u64> = TableDefinition::new("index_v1_commits");
 const CHANGES: TableDefinition<(u64, &str, u64), ()> = TableDefinition::new("index_v2_changes");
@@ -59,7 +73,7 @@ pub(crate) struct Mutation {
     pub links: Vec<crate::Link>,
 }
 
-pub(crate) struct IndexStore(Database);
+pub(crate) struct IndexStore(Lease);
 
 fn head(log: &impl ReadableTable<u64, u64>) -> Result<u64> {
     Ok(log.last()?.map_or(0, |(key, _)| key.value()))
@@ -79,18 +93,21 @@ fn location(
 
 impl IndexStore {
     pub(crate) fn open(path: impl AsRef<Path>, cache_bytes: usize, schema: Schema) -> Result<Self> {
-        let db = Database::builder()
-            .set_cache_size(cache_bytes)
-            .create(path)?;
-        Self::prepare_schema(db, schema)
+        Self::prepare(Lease::shared(path.as_ref(), cache_bytes)?, schema)
     }
 
-    pub(crate) fn prepare_schema(db: Database, schema: Schema) -> Result<Self> {
-        let tx = db.begin_write()?;
+    #[cfg(test)]
+    pub(crate) fn prepare_schema(db: redb::Database, schema: Schema) -> Result<Self> {
+        Self::prepare(Lease::exclusive(db), schema)
+    }
+
+    fn prepare(lease: Lease, schema: Schema) -> Result<Self> {
+        let tx = lease.begin_write()?;
         metadata::initialize(&tx, &schema)?;
         tx.open_table(LOG)?;
+        tx.open_table(requests::RECEIPTS)?;
+        tx.open_table(ledger::APPLIED)?;
         tx.open_table(CHANGES)?;
-        tx.open_table(export::LINKS)?;
         relations::initialize(&tx)?;
         fields::initialize(&tx)?;
         for name in std::iter::once("").chain(schema.keys().map(String::as_str)) {
@@ -100,14 +117,15 @@ impl IndexStore {
             tx.open_table(t.edges())?;
         }
         tx.commit()?;
-        Ok(Self(db))
+        lease.validate_on_reopen(Box::new(move |db| metadata::unchanged(db, &schema)));
+        Ok(Self(lease))
     }
 
     pub(crate) fn revision(&self) -> Result<u64> {
         head(&self.0.begin_read()?.open_table(LOG)?)
     }
 
-    fn read_at(&self, at: u64) -> Result<ReadTransaction> {
+    fn read_at(&self, at: u64) -> Result<Held<ReadTransaction>> {
         let tx = self.0.begin_read()?;
         if at > head(&tx.open_table(LOG)?)? {
             return Err("revision not yet available".into());
@@ -119,7 +137,7 @@ impl IndexStore {
         Self::publish(self.begin_write()?, writes)
     }
 
-    fn publish(tx: redb::WriteTransaction, writes: &[Mutation]) -> Result<u64> {
+    fn publish(tx: Held<WriteTransaction>, writes: &[Mutation]) -> Result<u64> {
         let first = writes.first().ok_or("empty transaction")?;
         let current = head(&tx.open_table(LOG)?)?;
         let next = current.checked_add(1).ok_or("revision exhausted")?;
@@ -172,20 +190,6 @@ impl IndexStore {
         relations::apply(&tx, writes, next)?;
         fields::apply(&tx, writes, next)?;
         metadata::finalize(&tx, next)?;
-        let mut history = tx.open_table(export::LINKS)?;
-        for write in writes {
-            let links: Vec<_> = write
-                .links
-                .iter()
-                .map(|l| (l.field, l.target, l.id))
-                .collect();
-            history.insert(
-                (next, write.name, write.id),
-                bincode::serialize(&links)?.as_slice(),
-            )?;
-        }
-        drop(history);
-        // Keep the original revision directory. CHANGES lists every member of a commit.
         tx.open_table(LOG)?.insert(next, first.id)?;
         tx.commit()?;
         Ok(next)
@@ -210,3 +214,4 @@ impl IndexStore {
         Ok(value.value().to_vec())
     }
 }
+mod ordered;

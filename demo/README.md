@@ -1,8 +1,10 @@
 # Thread Browser
 
-Open the macOS app from the repository root with `open "demo/target/Thread Browser.app"`. It defaults to the larger local database. Alternatively run `cargo run --manifest-path demo/Cargo.toml -- demo/inbox.redb` for the smaller database. Close a window before opening that file in another process. The app and benchmark each hold the embedded database open exclusively.
+Open the macOS app from the repository root with `open "demo/target/Thread Browser.app"`. It defaults to the larger local database. Alternatively run `cargo run --manifest-path demo/Cargo.toml -- demo/inbox.redb` for the smaller database. Several windows, or a window and the benchmark, can use the same file at once.
 
-The left pane starts with the 20 most recently updated active threads. **Include settled** merges in settled threads and returns to page one. Select a row to open the conversation at its latest reply. Scroll up to read earlier messages and use **Jump to latest** to return. The virtual list fetches six-message pages as needed and keeps up to three decoded pages per open conversation. Expand a diagnostic trace inline. Times are relative to fixture generation. The status bar shows elapsed data loading time for the last action, excluding drawing.
+The first launch on a file generated before the current format upgrades it in place, which took about 2 s and 1 GB of extra disk space for the larger file. Copy the file first if you want to keep the old format, because an older build cannot open it afterwards.
+
+The left pane starts with the 20 most recently updated active threads. **Include settled** merges in settled threads and returns to page one. Select a row to open the conversation at its latest reply. Scroll up to read earlier messages and use **Jump to latest** to return. The virtual list fetches six-message pages as needed and keeps up to three decoded pages per open conversation. Expand a diagnostic trace inline. Write in the box below the conversation and press Enter to reply, which moves the thread to the top. **Settle** and **Reopen** move a thread between the two lists. Changes made by another window appear within about a second. Times are relative to fixture generation. The status bar shows elapsed data loading time for the last action, excluding drawing.
 
 ## Reproduce
 
@@ -20,7 +22,7 @@ Omit the count to benchmark an existing file. Run the two suites with `cargo tes
 
 ## Measured workflow
 
-These are generated, read-only snapshots of engineering discussions. No private conversations were used. Diagnostic trace text accounts for most bytes. The database stores a compact activity projection and six-message transcript chunks. Imported activity keys combine reverse last-reply time with a thread ID tie-breaker. Active and settled records occupy separate indexed groups. A page reads at most 21 candidate keys per selected group, merges them in order and resolves at most 20 summaries. The underlying peer may cache 64 IDs per page. Previous pages reuse saved cursors. This tests local embedded reads. It does not test live index maintenance after a reply, remote transfers or rendering time.
+These are generated engineering discussions. The measurements were taken on the original read-only fixtures, before replies and the format upgrade were added. No private conversations were used. Diagnostic trace text accounts for most bytes. The database stores a compact activity projection and six-message transcript chunks. Imported activity keys combine reverse last-reply time with a thread ID tie-breaker. Active and settled records occupy separate indexed groups. A page reads at most 21 candidate keys per selected group, merges them in order and resolves at most 20 summaries. The underlying peer may cache 64 IDs per page. Previous pages reuse saved cursors. This measures local embedded reads. It does not measure replies, remote transfers or rendering time.
 
 | Fixture | Threads | Active | Settled | Messages | Text + traces | File bytes |
 |---|---:|---:|---:|---:|---:|---:|

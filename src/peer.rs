@@ -1,5 +1,6 @@
 //! In-process query peers sharing a durable source and independent read caches.
 mod fields;
+mod reader;
 mod sync;
 use crate::{Result, cache::Cache, index_store::IndexStore};
 use std::{
@@ -59,6 +60,7 @@ pub struct CacheStats {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
+    Ordered(Arc<(Vec<u8>, Vec<u8>)>, u64),
     Field(&'static str, Arc<[u8]>, u64, Option<u64>),
     Location(&'static str, u64, u64),
     Body(&'static str, u64, u64),
@@ -68,6 +70,7 @@ enum Key {
 
 #[derive(Clone)]
 enum Value {
+    Ordered(Arc<[Vec<u8>]>),
     Location(Option<(u64, u64)>),
     Body(Arc<[u8]>),
     Page(Arc<[u64]>),
@@ -83,59 +86,7 @@ struct State {
     stats: CacheStats,
 }
 
-impl State {
-    fn read(&mut self, key: Key) -> Result<Value> {
-        if let Some(value) = self.cache.get(&key) {
-            return Ok(value);
-        }
-        if !self.online {
-            return Err("missing segment while offline".into());
-        }
-        let extra = if let Key::Field(_, ref prefix, ..) = key {
-            prefix.len()
-        } else {
-            0
-        };
-        let value = match key {
-            Key::Field(_, ref prefix, at, after) => {
-                self.stats.index_reads += 1;
-                Value::Page(self.source.field_page(prefix, at, after, PAGE_SIZE)?.into())
-            }
-            Key::Location(name, id, at) => {
-                self.stats.index_reads += 1;
-                Value::Location(self.source.locate(name, id, at)?)
-            }
-            Key::Related(name, link, at, after) => {
-                self.stats.index_reads += 1;
-                Value::Page(
-                    self.source
-                        .related(name, link, at, after, PAGE_SIZE)?
-                        .into(),
-                )
-            }
-            Key::Page(name, group, at, after) => {
-                self.stats.index_reads += 1;
-                Value::Page(self.source.page(name, group, at, after, PAGE_SIZE)?.into())
-            }
-            Key::Body(name, id, version) => {
-                self.stats.body_reads += 1;
-                Value::Body(self.source.body(name, id, version)?.into())
-            }
-        };
-        let payload = match &value {
-            Value::Location(_) => 0,
-            Value::Page(ids) => std::mem::size_of_val(ids.as_ref()),
-            Value::Body(bytes) => bytes.len(),
-        };
-        self.cache.insert(
-            key,
-            value.clone(),
-            size_of::<(Key, Value)>() + payload + extra,
-        );
-        Ok(value)
-    }
-}
-
+mod read;
 #[derive(Clone)]
 pub struct Peer(Arc<Mutex<State>>, pub(crate) crate::collections::Registry);
 

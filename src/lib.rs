@@ -161,11 +161,17 @@ mod index_store;
 mod peer;
 pub use peer::{CacheStats, Database, Peer, Record, Snapshot};
 mod field;
-pub use field::Index;
+mod index;
+pub use index::Index;
+mod layout;
+pub use layout::Layout;
 mod collections;
+mod schema;
 pub use collections::{
     Builder, Collection, Entity, Pending, RawCollection, ReadCollection, Transaction,
 };
+mod migrations;
+pub use migrations::{AppliedMigration, DataMigration, MigrationProgress};
 mod reference;
 pub use reference::{Id, Link};
 mod board;
@@ -174,10 +180,34 @@ mod manifest;
 mod remote;
 mod segments;
 mod tree;
+mod walk;
 pub use remote::RemoteSnapshot as PublishedSnapshot;
 pub use remote::{RemotePeer, RemoteSnapshot};
-pub use segments::SegmentServer;
+pub use segments::{Compaction, SegmentServer};
 mod background;
 pub use background::ReplicationWorker;
 #[cfg(test)]
 mod suite;
+
+mod subscription;
+pub use index_store::requests::{CommitChanges, Receipt, RecordChange, Version};
+pub use subscription::{Event, RowChange, Subscription};
+
+mod key;
+mod query;
+pub use key::OrderKey;
+pub use query::{Cursor, Page, Query, Reader, Row};
+pub use rust_database_derive::{Entity, Layout};
+#[doc(hidden)]
+pub mod derived {
+    pub use crate::key::{Reference, decode, encode, index_key};
+    pub use crate::layout::{Shape, fingerprinted};
+}
+pub fn decode_previous<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
+    key::decode_body(body)
+}
+
+mod delete;
+pub use delete::DeletePlan;
+mod transport;
+pub use transport::Credentials;

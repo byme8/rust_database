@@ -8,6 +8,7 @@ mod operations;
 mod publication;
 mod published;
 mod random;
+mod slices;
 mod storage;
 mod wire;
 

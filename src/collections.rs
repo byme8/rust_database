@@ -1,13 +1,15 @@
 use crate::{
     Database, Record, Result, Snapshot,
-    index_store::{Batch, IndexStore, Mutation},
+    index_store::{Batch, Mutation},
 };
-use std::{any::TypeId, collections::HashMap, marker::PhantomData, path::Path, sync::Arc};
+use std::{any::TypeId, collections::HashMap, marker::PhantomData, sync::Arc};
 
 /// NAME is the durable namespace. Keep it stable across builds and peers.
 pub trait Entity: Sized + 'static {
     const NAME: &'static str;
     const INDEXES: &'static [crate::Index<Self>] = &[];
+    const PREVIOUS_CODECS: &'static [&'static str] = &[];
+    const REFERENCES: &'static [(&'static str, &'static str)] = &[];
     /// Override for a stable codec identifier across Rust type renames.
     fn codec_id() -> &'static str {
         std::any::type_name::<Self>()
@@ -29,31 +31,21 @@ fn registered<T: Entity>(registry: &Registry) -> Result<()> {
 }
 
 pub struct Builder {
-    types: Vec<(&'static str, TypeId, Result<String>)>,
-    cache: usize,
+    pub(crate) types: Vec<crate::index_store::Registration>,
+    pub(crate) migrations: Vec<crate::migrations::NamedMigration>,
+    pub(crate) retired: Vec<&'static str>,
+    pub(crate) cache: usize,
 }
 
 impl Builder {
     pub fn collection<T: Entity>(mut self) -> Self {
         self.types
-            .push((T::NAME, TypeId::of::<T>(), crate::field::schema::<T>()));
+            .push(crate::index_store::Registration::new::<T>());
         self
     }
     pub fn cache_bytes(mut self, bytes: usize) -> Self {
         self.cache = bytes;
         self
-    }
-    pub fn open(self, path: impl AsRef<Path>) -> Result<Database> {
-        let mut registry = HashMap::new();
-        let mut schema = std::collections::BTreeMap::new();
-        for (name, ty, codec) in self.types {
-            schema.insert(name.to_owned(), codec?);
-            if name.trim().is_empty() || registry.insert(name, ty).is_some() {
-                return Err("empty codec or invalid collection name".into());
-            }
-        }
-        let store = IndexStore::open(path, self.cache, schema)?;
-        Ok(Database(Arc::new(store), Arc::new(registry)))
     }
 }
 
@@ -61,6 +53,8 @@ impl Database {
     pub fn builder() -> Builder {
         Builder {
             types: vec![],
+            migrations: vec![],
+            retired: vec![],
             cache: 32 * 1024 * 1024,
         }
     }
@@ -113,7 +107,7 @@ impl Database {
         Ok((tx.batch.commit()?, result))
     }
 
-    fn validate(&self, writes: &[Mutation]) -> Result<()> {
+    pub(crate) fn validate(&self, writes: &[Mutation]) -> Result<()> {
         for write in writes {
             for link in &write.links {
                 if link.field.trim().is_empty() || !self.1.contains_key(link.target) {
@@ -126,8 +120,8 @@ impl Database {
 }
 
 pub struct Transaction<'a> {
-    registry: &'a Registry,
-    batch: Batch,
+    pub(crate) registry: &'a Registry,
+    pub(crate) batch: Batch,
 }
 
 impl Transaction<'_> {

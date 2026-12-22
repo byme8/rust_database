@@ -1,6 +1,6 @@
 //! Current outgoing targets let us retract previous edges without decoding bodies.
 //! Reverse membership history lets pinned snapshots keep using their own revision.
-use super::{IndexStore, Mutation, Tables, location};
+use super::{DELETED, IndexStore, Mutation, Tables, export::LINKS, location};
 use crate::{Link, Result};
 use redb::{
     MultimapTableDefinition, ReadableMultimapTable, ReadableTable, TableDefinition, TableHandle,
@@ -12,8 +12,10 @@ type Outgoing<'a> = (&'a str, &'a str, u64);
 type ReverseKey<'a> = (&'a str, &'a str, &'a str, u64, u64, u64);
 pub(super) const OUTGOING: MultimapTableDefinition<(&str, u64), Outgoing<'_>> =
     MultimapTableDefinition::new("index_v3_outgoing");
-const INCOMING: TableDefinition<(&str, u64), u64> = TableDefinition::new("incoming_count_v1");
-const REVERSE: TableDefinition<ReverseKey<'_>, bool> = TableDefinition::new("index_v3_reverse");
+pub(super) const INCOMING: TableDefinition<(&str, u64), u64> =
+    TableDefinition::new("incoming_count_v1");
+pub(super) const REVERSE: TableDefinition<ReverseKey<'_>, bool> =
+    TableDefinition::new("index_v3_reverse");
 
 pub(super) fn initialize(tx: &WriteTransaction) -> Result<()> {
     let outgoing = tx.open_multimap_table(OUTGOING)?;
@@ -31,34 +33,72 @@ pub(super) fn initialize(tx: &WriteTransaction) -> Result<()> {
         }
     }
     tx.open_table(REVERSE)?;
+    tx.open_table(LINKS)?;
     Ok(())
 }
 
+fn exists(tx: &WriteTransaction, target: &str, id: u64, revision: u64) -> Result<bool> {
+    let deleted = tx.open_table(DELETED)?.get((target, id))?.is_some();
+    let locations = tx.open_table(Tables::new(target).locations())?;
+    Ok(!deleted && location(&locations, id, revision)?.is_some())
+}
+
 pub(super) fn apply(tx: &WriteTransaction, writes: &[Mutation], revision: u64) -> Result<()> {
+    for link in writes.iter().flat_map(|write| &write.links) {
+        if link.field.trim().is_empty() || link.target.trim().is_empty() {
+            return Err("empty relation field or target".into());
+        }
+        if !exists(tx, link.target, link.id, revision)? {
+            return Err("missing relation target".into());
+        }
+    }
+    connect(tx, writes, revision)?;
+    let counts = tx.open_table(INCOMING)?;
+    for write in writes {
+        if write.delete && counts.get((write.name, write.id))?.is_some() {
+            return Err("record is still referenced".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn require_live_targets(tx: &WriteTransaction) -> Result<()> {
+    for row in tx.open_multimap_table(OUTGOING)?.iter()? {
+        let (source, links) = row?;
+        for link in links {
+            let link = link?;
+            let ((name, id), (field, target, to)) = (source.value(), link.value());
+            if !exists(tx, target, to, u64::MAX)? {
+                return Err(
+                    format!("{name} {id}: {field} points at missing {target} record {to}").into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn connect(tx: &WriteTransaction, writes: &[Mutation], revision: u64) -> Result<()> {
+    let mut history = tx.open_table(LINKS)?;
     let mut outgoing = tx.open_multimap_table(OUTGOING)?;
     let mut reverse = tx.open_table(REVERSE)?;
     let mut counts = tx.open_table(INCOMING)?;
     for write in writes {
         let mut new = BTreeMap::new();
         for link in &write.links {
-            if link.field.trim().is_empty() || link.target.trim().is_empty() {
-                return Err("empty relation field or target".into());
-            }
             if new.insert(link.field, (link.target, link.id)).is_some() {
                 return Err("duplicate relation field".into());
             }
-            // All staged locations are visible inside this transaction, even
-            // when the target was inserted after its source.
-            let locations = tx.open_table(Tables::new(link.target).locations())?;
-            if tx
-                .open_table(super::DELETED)?
-                .get((link.target, link.id))?
-                .is_some()
-                || location(&locations, link.id, revision)?.is_none()
-            {
-                return Err("missing relation target".into());
-            }
         }
+        let recorded: Vec<_> = write
+            .links
+            .iter()
+            .map(|link| (link.field, link.target, link.id))
+            .collect();
+        history.insert(
+            (revision, write.name, write.id),
+            bincode::serialize(&recorded)?.as_slice(),
+        )?;
         let source = (write.name, write.id);
         for previous in outgoing.remove_all(source)? {
             let previous = previous?;
@@ -94,12 +134,6 @@ pub(super) fn apply(tx: &WriteTransaction, writes: &[Mutation], revision: u64) -
                     true,
                 )?;
             }
-        }
-    }
-    // Check the final graph so transaction ordering does not affect deletions.
-    for write in writes {
-        if write.delete && counts.get((write.name, write.id))?.is_some() {
-            return Err("record is still referenced".into());
         }
     }
     Ok(())

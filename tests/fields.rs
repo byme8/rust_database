@@ -157,7 +157,7 @@ fn pagination_across_pages_and_schema_mismatch() -> Result<()> {
             unreachable!()
         }
         fn decode(_: &[u8]) -> Result<Self> {
-            unreachable!()
+            Ok(Self)
         }
     }
     let f = Fixture::new()?;
@@ -192,7 +192,8 @@ fn pagination_across_pages_and_schema_mismatch() -> Result<()> {
         published.lookup::<Member>("team", "", Some(Id::new(63)), 90)?,
         expected
     );
-    assert!(published.resolve(Id::<Changed>::new(1)).is_err());
+    assert!(published.resolve(Id::<Changed>::new(1))?.is_some());
+    assert!(published.lookup::<Changed>("team", "", None, 1).is_err());
     drop((view, db));
     assert!(
         Database::builder()

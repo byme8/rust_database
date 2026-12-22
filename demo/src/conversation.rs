@@ -138,7 +138,18 @@ impl Browser {
                     .h(px(48.))
                     .border_t_1()
                     .border_color(p.line)
-                    .child(note("Oldest first  ·  History loads as you scroll"))
+                    .children(
+                        self.draft
+                            .clone()
+                            .map(|draft| div().flex_1().min_w_0().child(draft)),
+                    )
+                    .child(self.control(
+                        cx,
+                        "settle",
+                        if row.settled { "Reopen" } else { "Settle" },
+                        true,
+                        Action::ToggleSettled,
+                    ))
                     .child(self.control(cx, "latest", "Jump to latest", true, Action::Latest)),
             )
     }

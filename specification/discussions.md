@@ -33,6 +33,6 @@ fn record(path: &std::path::Path) -> Result<()> {
 
 Use Id<T> for type-safe identity. Implement Entity::links with one Link::new per populated field. A transaction checks targets against its final staged records, so sources can precede targets. The writer maintains a current outgoing index and a versioned reverse index in the same durable transaction. Reassigning a field retracts the old edge and adds the new one. Previous revisions remain readable.
 
-Snapshot::resolve loads the typed target. Snapshot::related returns typed source IDs without loading their bodies. Its cache key includes source collection, field name, target collection and ID, snapshot revision and cursor. Field names are stable strings. Renaming an indexed field or adding links to old records requires a future migration and backfill.
+Snapshot::resolve loads the typed target. Snapshot::related returns typed source IDs without loading their bodies. Its cache key includes source collection, field name, target collection and ID, snapshot revision and cursor. Field names are stable strings. Renaming a linked field or adding links to old records needs a rebuild. `open_or_migrate` does it when the change shows in `Entity::REFERENCES`, which the derive fills in. These hand-written entities do not declare it, so for them the change is not detected.
 
 Run `cargo test --test discussion --test references` for the [application scenarios](../tests/discussion.rs) and [index invariants](../tests/references.rs).

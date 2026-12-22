@@ -40,7 +40,7 @@ impl<T> fmt::Debug for Id<T> {
 }
 
 /// A named, single-valued reference emitted by Entity::links.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Link {
     pub(crate) field: &'static str,
     pub(crate) target: &'static str,

@@ -1,5 +1,5 @@
 use super::{
-    NAMES, NODE, Storage, TAG,
+    NAMES, NODE, Scratch, Storage, TAG, Tag,
     model::{self, State, Write},
     open,
 };
@@ -156,24 +156,47 @@ fn power_loss_during_recovery_is_recoverable() -> Result<()> {
 }
 
 #[test]
-#[ignore = "BROKEN: a crash during first creation leaves a file that never opens"]
-fn power_loss_while_creating_the_database_does_not_block_the_next_start() -> Result<()> {
-    let mut blocked = Vec::new();
+fn power_loss_while_creating_the_file_does_not_block_the_next_start() -> Result<()> {
+    let files = Scratch::new()?;
     for n in 1.. {
         let storage = Storage::default();
+        storage.fail(n, true);
+        let created = redb::Database::builder().create_with_backend(storage.clone());
+        let hit = storage.hit();
+        for seed in 0..2 {
+            let path = files.0.join(format!("{n}-{seed}"));
+            let partial = files.0.join(format!("{n}-{seed}.creating"));
+            std::fs::write(&partial, storage.after_power_loss(seed).image())?;
+            let db = Database::builder().collection::<Tag>().open(&path)?;
+            assert_eq!(db.peer(0)?.snapshot().revision(), 0);
+            assert!(!partial.exists());
+        }
+        drop(created);
+        if !hit {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn power_loss_while_preparing_a_new_file_does_not_block_the_next_start() -> Result<()> {
+    let empty = Storage::default();
+    drop(redb::Database::builder().create_with_backend(empty.clone())?);
+    for n in 1.. {
+        let storage = empty.fork();
         storage.fail(n, true);
         let opened = open(&storage);
         let hit = storage.hit();
         for seed in 0..12 {
-            if let Err(error) = open(&storage.after_power_loss(seed)) {
-                blocked.push(format!("operation {n}, seed {seed}: {error}"));
-            }
+            let next = open(&storage.after_power_loss(seed))
+                .map_err(|error| format!("operation {n}, seed {seed}: {error}"))?;
+            assert_eq!(next.peer(0)?.snapshot().revision(), 0);
         }
         drop(opened);
         if !hit {
-            break;
+            return Ok(());
         }
     }
-    assert!(blocked.is_empty(), "{blocked:#?}");
     Ok(())
 }

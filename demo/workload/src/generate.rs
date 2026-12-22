@@ -117,7 +117,7 @@ pub fn seed(path: &Path, threads: u64) -> Result<Stats> {
     if path.exists() || temp.exists() {
         return Err("choose a fresh fixture path".into());
     }
-    let db = database(&temp)?;
+    let db = live(&temp)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let mut stats = Stats {
         threads,
@@ -150,9 +150,7 @@ pub fn seed(path: &Path, threads: u64) -> Result<Stats> {
                     preview: posts[0].text.clone(),
                     author: posts[0].author.clone(),
                 };
-                let sort_key = ((u32::MAX as u64 - latest) << 32) | id;
-                tx.collection::<Summary>()?
-                    .insert(sort_key, settled as u64, &row)?;
+                tx.collection::<Activity>()?.create(0, &Activity(row))?;
                 stats.active += u64::from(!settled);
                 stats.messages += posts.len() as u64;
                 stats.bytes += posts

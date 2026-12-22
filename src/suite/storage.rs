@@ -62,6 +62,10 @@ impl Storage {
         self.inner().faults.hit
     }
 
+    pub fn image(&self) -> Vec<u8> {
+        self.inner().live.clone()
+    }
+
     pub fn after_power_loss(&self, seed: u64) -> Self {
         let inner = self.inner();
         let mut image = inner.durable.clone();

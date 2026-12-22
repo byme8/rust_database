@@ -1,67 +1,34 @@
 use crate::{
     Entity, Id, Record, Result,
     manifest::{self, Manifest},
-    segments::{Blocks, Client},
+    schema::Readable,
+    segments::{Blocks, Client, Frame},
     tree,
 };
 use std::{
-    collections::BTreeMap,
     net::SocketAddr,
-    path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
+
+const UPDATE_REQUIRED: &str = "published data needs a newer version of this application";
 
 /// A read-only peer with an independent persistent segment cache.
 #[derive(Clone)]
 pub struct RemotePeer {
     client: Arc<Client>,
     current: Arc<Mutex<Manifest>>,
-}
-
-fn check(old: &Manifest, new: &Manifest) -> Result<()> {
-    if new.schema != old.schema || new.identity != old.identity || new.revision < old.revision {
-        return Err("foreign or older database manifest".into());
-    }
-    Ok(())
+    installing: Arc<Mutex<()>>,
+    types: Arc<[Readable]>,
+    outdated: Arc<AtomicBool>,
 }
 
 impl RemotePeer {
-    pub fn connect(addr: SocketAddr, path: &Path, bytes: usize) -> Result<Self> {
-        let client = Client::open(addr, path, bytes)?;
-        let data = match client.head() {
-            Ok(bytes) => bytes,
-            Err(err)
-                if err.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                    matches!(
-                        e.kind(),
-                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
-                    )
-                }) =>
-            {
-                client.cached_head()?
-            }
-            Err(err) => return Err(err),
-        };
-        let next = Manifest::decode(&data)?;
-        if let Ok(cached) = client.cached_head() {
-            let old = Manifest::decode(&cached)?;
-            check(&old, &next)?;
-        }
-        client.save_head(&data)?;
-        Ok(Self {
-            client: Arc::new(client),
-            current: Arc::new(Mutex::new(next)),
-        })
-    }
-
-    pub fn offline(path: &Path, bytes: usize) -> Result<Self> {
-        let client = Client::open(([127, 0, 0, 1], 0).into(), path, bytes)?;
-        client.set_online(false);
-        let head = Manifest::decode(&client.cached_head()?)?;
-        Ok(Self {
-            client: Arc::new(client),
-            current: Arc::new(Mutex::new(head)),
-        })
+    pub fn submit(&self, id: u128, command: &[u8]) -> Result<crate::Receipt<Vec<u8>>> {
+        self.client
+            .submit(self.snapshot().manifest.identity, id, command)
     }
 
     pub fn snapshot(&self) -> RemoteSnapshot {
@@ -91,25 +58,42 @@ impl RemotePeer {
         self.client.fetches()
     }
     pub fn sync(&self) -> Result<u64> {
+        let _in_order = self.installing.lock().unwrap();
         self.install(self.client.head()?, false)
     }
+    pub fn update_required(&self) -> bool {
+        self.outdated.load(Ordering::Acquire)
+    }
 
-    pub(crate) fn receive(&self, socket: &mut Option<std::net::TcpStream>) -> Result<u64> {
+    pub(crate) fn receive(&self, socket: &mut Option<crate::transport::Socket>) -> Result<u64> {
         let snapshot = self.snapshot();
         match self.client.next_frame(socket, &snapshot.manifest)? {
-            Some(data) => self.install(data, true),
-            None => Ok(self.snapshot().revision()),
+            Frame::Commit(data) => {
+                let _in_order = self.installing.lock().unwrap();
+                self.install(data, true)
+            }
+            Frame::Heartbeat if self.update_required() => Err(UPDATE_REQUIRED.into()),
+            Frame::Heartbeat => Ok(self.snapshot().revision()),
+            Frame::HistoryPruned => {
+                *socket = None;
+                self.sync()
+            }
         }
     }
 
     fn install(&self, data: Vec<u8>, ordered: bool) -> Result<u64> {
         let next = Manifest::decode(&data)?;
         let mut head = self.current.lock().unwrap();
-        check(&head, &next)?;
+        head.precedes(&next)?;
+        let outdated = !next.readable_by(&self.types);
+        self.outdated.store(outdated, Ordering::Release);
+        if outdated {
+            return Err(UPDATE_REQUIRED.into());
+        }
         if ordered && next.revision > head.revision.saturating_add(1) {
             return Err("commit stream gap".into());
         }
-        if next.revision != head.revision || next.indexed > head.indexed {
+        if next.supersedes(&head) {
             self.client.save_head(&data)?;
             *head = next;
         }
@@ -138,10 +122,7 @@ impl RemoteSnapshot {
         )?
         .ok_or("revision predates publication")?;
         let historic = Manifest::decode(&bytes)?;
-        if historic.identity != view.manifest.identity
-            || historic.revision != revision
-            || historic.schema != view.manifest.schema
-        {
+        if historic.identity != view.manifest.identity || historic.revision != revision {
             return Err("invalid history entry".into());
         }
         view.manifest = historic;
@@ -159,7 +140,7 @@ impl RemoteSnapshot {
         self.get_raw("", id)
     }
     pub fn get_raw(&self, name: &str, id: u64) -> Result<Option<Record>> {
-        self.manifest.require(name, None)?;
+        self.manifest.require_name(name)?;
         let Some(entry) = self.manifest.entry(&*self.client, name, id)? else {
             return Ok(None);
         };
@@ -173,11 +154,7 @@ impl RemoteSnapshot {
     }
 
     pub fn resolve<T: Entity>(&self, id: Id<T>) -> Result<Option<T>> {
-        self.manifest
-            .require(T::NAME, Some(&crate::field::schema::<T>()?))?;
-        self.get_raw(T::NAME, id.raw())?
-            .map(|r| T::decode(&r.body))
-            .transpose()
+        crate::Reader::fetch(self, id)
     }
 
     pub fn ids(&self, group: u64, after: Option<u64>, limit: usize) -> Result<Vec<u64>> {
@@ -190,7 +167,7 @@ impl RemoteSnapshot {
         after: Option<u64>,
         limit: usize,
     ) -> Result<Vec<u64>> {
-        self.manifest.require(name, None)?;
+        self.manifest.require_name(name)?;
         self.merge(&manifest::group(name, group)?, after, limit)
     }
     pub fn related<S: Entity, T: Entity>(
@@ -200,10 +177,8 @@ impl RemoteSnapshot {
         after: Option<u64>,
         limit: usize,
     ) -> Result<Vec<Id<S>>> {
-        self.manifest
-            .require(S::NAME, Some(&crate::field::schema::<S>()?))?;
-        self.manifest
-            .require(T::NAME, Some(&crate::field::schema::<T>()?))?;
+        self.manifest.require_reference::<S>(field)?;
+        self.manifest.require::<T>()?;
         let prefix = manifest::relation(S::NAME, field, T::NAME, target.raw())?;
         Ok(self
             .merge(&prefix, after, limit)?
@@ -211,42 +186,12 @@ impl RemoteSnapshot {
             .map(Id::new)
             .collect())
     }
-
-    fn merge(&self, prefix: &[u8], after: Option<u64>, limit: usize) -> Result<Vec<u64>> {
-        let mut ids = Vec::new();
-        let mut cursor = after.map(|id| manifest::key(prefix, id));
-        while ids.len() < limit {
-            let count = (limit - ids.len()).min(64);
-            let scan = |root| tree::scan(&*self.client, root, prefix, cursor.as_deref(), count);
-            let base = scan(self.manifest.base)?;
-            let tail = scan(self.manifest.recent)?;
-            // Only emit the interval fully covered by both sorted scans.
-            let end = [&base, &tail]
-                .into_iter()
-                .filter(|rows| rows.len() == count)
-                .map(|rows| rows.last().unwrap().0.clone())
-                .min();
-            let mut merged = BTreeMap::new();
-            for (key, value) in base.into_iter().chain(tail) {
-                if end.as_ref().is_none_or(|e| key <= *e) {
-                    merged.insert(key, !value.is_empty());
-                }
-            }
-            for (key, active) in merged {
-                if active {
-                    ids.push(u64::from_be_bytes(key[prefix.len()..].try_into()?));
-                    if ids.len() == limit {
-                        break;
-                    }
-                }
-            }
-            if end.is_none() {
-                break;
-            }
-            cursor = end;
-        }
-        Ok(ids)
-    }
 }
 
 mod local;
+mod mirror;
+
+mod merge;
+mod open;
+mod ordered;
+mod reader;

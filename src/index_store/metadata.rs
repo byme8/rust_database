@@ -1,23 +1,25 @@
 use super::{IndexStore, Mutation};
-use crate::{Database, Result};
-use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableHandle, WriteTransaction};
-use std::{
-    collections::BTreeMap,
-    time::{SystemTime, UNIX_EPOCH},
+use crate::{
+    Database, Result,
+    schema::{Schema, reject_unversioned_change},
 };
+use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableHandle, WriteTransaction};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(crate) type Schema = BTreeMap<String, String>;
-const SCHEMA: TableDefinition<u8, &[u8]> = TableDefinition::new("schema_v1");
+pub(super) const SCHEMA: TableDefinition<u8, &[u8]> = TableDefinition::new("schema_v1");
 pub(super) const TIMES: TableDefinition<u64, u64> = TableDefinition::new("commit_microseconds_v1");
 pub(super) const DELETED: TableDefinition<(&str, u64), u64> = TableDefinition::new("deleted_v1");
+
+pub(crate) const MIGRATION_REQUIRED: &str = "collection or codec mismatch: migration required";
 
 pub(super) fn initialize(tx: &WriteTransaction, schema: &Schema) -> Result<()> {
     let mut table = tx.open_table(SCHEMA)?;
     let stored = table.get(0)?.map(|v| v.value().to_vec());
     if let Some(bytes) = stored {
         let old: Schema = bincode::deserialize(&bytes)?;
+        reject_unversioned_change(&old, schema)?;
         if old != *schema {
-            return Err("collection or codec mismatch: migration required".into());
+            return Err(MIGRATION_REQUIRED.into());
         }
     } else {
         // Legacy files recorded names in their table layout but no codec identity.
@@ -35,6 +37,14 @@ pub(super) fn initialize(tx: &WriteTransaction, schema: &Schema) -> Result<()> {
     }
     tx.open_table(TIMES)?;
     tx.open_table(DELETED)?;
+    Ok(())
+}
+
+pub(super) fn unchanged(db: &redb::Database, schema: &Schema) -> Result<()> {
+    let bytes = db.begin_read()?.open_table(SCHEMA)?.get(0)?;
+    if bytes.is_none_or(|v| bincode::serialize(schema).ok().as_deref() != Some(v.value())) {
+        return Err("schema changed by another instance: reopen the database".into());
+    }
     Ok(())
 }
 

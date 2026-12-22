@@ -23,6 +23,7 @@ impl Discussions {
     }
 
     pub fn view(&self) -> BoardView {
+        let _ = self.peer.sync();
         BoardView(View::Local(self.peer.snapshot()))
     }
 

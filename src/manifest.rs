@@ -1,5 +1,6 @@
 use crate::{
-    Result,
+    Entity, Result,
+    schema::{Readable, has_index, reference_form},
     segments::{Blocks, Hash},
     tree,
 };
@@ -165,13 +166,59 @@ impl Manifest {
 }
 
 impl Manifest {
-    pub fn require(&self, name: &str, codec: Option<&str>) -> Result<()> {
-        if name.is_empty() && codec.is_none() {
-            return Ok(());
+    pub fn precedes(&self, next: &Self) -> Result<()> {
+        if next.identity != self.identity || next.revision < self.revision {
+            return Err("foreign or older database manifest".into());
         }
-        let stored = self.schema.get(name).ok_or("unknown collection")?;
-        if codec.is_some_and(|c| c != stored) {
-            return Err("incompatible codec".into());
+        Ok(())
+    }
+
+    pub fn supersedes(&self, current: &Self) -> bool {
+        self.revision != current.revision
+            || self.indexed > current.indexed
+            || self.schema != current.schema
+    }
+
+    pub fn readable_by(&self, types: &[Readable]) -> bool {
+        types.iter().all(|entry| {
+            let stored = self.schema.get(entry.name);
+            stored.is_none_or(|stored| entry.reads(stored))
+        })
+    }
+
+    pub fn require_name(&self, name: &str) -> Result<&str> {
+        match self.schema.get(name) {
+            Some(stored) => Ok(stored),
+            None if name.is_empty() => Ok(""),
+            None => Err("unknown collection".into()),
+        }
+    }
+
+    pub fn require<T: Entity>(&self) -> Result<()> {
+        let stored = self.schema.get(T::NAME).ok_or("unknown collection")?;
+        if !Readable::of::<T>()?.reads(stored) {
+            return Err(format!("incompatible codec for {}", T::NAME).into());
+        }
+        Ok(())
+    }
+
+    pub fn require_reference<T: Entity>(&self, name: &str) -> Result<()> {
+        self.require::<T>()?;
+        for (field, target) in T::REFERENCES {
+            if *field == name && !has_index(&self.schema[T::NAME], &reference_form(field, target)) {
+                return Err(format!("reference {name} is not in this publication").into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn require_index<T: Entity>(&self, name: &str) -> Result<()> {
+        self.require::<T>()?;
+        let Some(index) = T::INDEXES.iter().find(|index| index.name == name) else {
+            return Err("unknown index".into());
+        };
+        if !has_index(&self.schema[T::NAME], &index.stored_form()) {
+            return Err(format!("index {name} is not in this publication").into());
         }
         Ok(())
     }

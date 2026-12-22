@@ -1,4 +1,6 @@
 //! Publisher-only packs. The wire and cache still address individual verified blocks.
+mod locator;
+mod sweep;
 use super::{Blocks, Disk, Hash, MAX_BYTES, check, digest, replace};
 use crate::{Result, tree};
 use std::{
@@ -8,6 +10,7 @@ use std::{
     path::Path,
     sync::Mutex,
 };
+pub use sweep::Compaction;
 const ROW: usize = 40;
 const LIMIT: usize = 8 << 20;
 
@@ -44,6 +47,11 @@ fn find(path: &Path, key: Hash) -> Result<Option<Vec<u8>>> {
 
 impl Disk {
     pub(super) fn packed(&self, key: Hash) -> Result<Vec<u8>> {
+        if let Ok(Some(pack)) = locator::hint(self, key)
+            && let Ok(Some(data)) = find(&self.path(pack).with_extension("pack"), key)
+        {
+            return Ok(data);
+        }
         for entry in fs::read_dir(self.root.join("blocks"))? {
             let path = entry?.path();
             if path.extension().is_some_and(|x| x == "pack")
@@ -114,8 +122,12 @@ impl<'a> Batch<'a> {
             bytes[at + 36..at + 40].copy_from_slice(&u32::try_from(data.len())?.to_be_bytes());
             bytes.extend(data);
         }
-        let path = self.disk.path(digest(&bytes)).with_extension("pack");
-        replace(&path, &bytes)
+        let hash = digest(&bytes);
+        let path = self.disk.path(hash).with_extension("pack");
+        replace(&path, &bytes)?;
+        // Hints are disposable. A locator write failure leaves the pack readable.
+        let _ = locator::append(self.disk, hash, &bytes);
+        Ok(())
     }
 }
 
