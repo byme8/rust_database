@@ -61,6 +61,7 @@ impl IndexStore {
             let outgoing = tx.open_multimap_table(OUTGOING)?;
             let deleted = tx.open_table(super::DELETED)?;
             let history = tx.open_table(LINKS)?;
+            let values = tx.open_table(super::fields::VALUES)?;
             let mut active = manifest.revision;
             for item in changes.range((manifest.revision + 1, "", 0)..)? {
                 let (k, _) = item?;
@@ -83,6 +84,14 @@ impl IndexStore {
                         continue;
                     }
                     if del.value() == revision {
+                        super::fields::publish(
+                            &values,
+                            (name, id, revision),
+                            false,
+                            &mut manifest,
+                            &batch,
+                            &mut sorted,
+                        )?;
                         manifest.delete(&batch, name, id)?;
                         continue;
                     }
@@ -118,6 +127,14 @@ impl IndexStore {
                     }
                     links
                 };
+                super::fields::publish(
+                    &values,
+                    (name, id, revision),
+                    bootstrap,
+                    &mut manifest,
+                    &batch,
+                    &mut sorted,
+                )?;
                 let entry = Entry {
                     group,
                     version,

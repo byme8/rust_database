@@ -26,9 +26,9 @@ pub(super) fn initialize(tx: &WriteTransaction, schema: &Schema) -> Result<()> {
                 .name()
                 .strip_prefix("collection_")
                 .and_then(|s| s.strip_suffix("_locations"))
-                && !schema.contains_key(name)
+                && schema.get(name).is_none_or(|s| s.contains('\0'))
             {
-                return Err("missing legacy collection".into());
+                return Err("legacy collection missing or requires index backfill".into());
             }
         }
         table.insert(0, bincode::serialize(schema)?.as_slice())?;
@@ -97,6 +97,7 @@ impl Mutation {
             group: 0,
             body: vec![],
             links: vec![],
+            fields: vec![],
             delete: true,
         }
     }

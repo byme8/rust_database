@@ -173,7 +173,8 @@ impl RemoteSnapshot {
     }
 
     pub fn resolve<T: Entity>(&self, id: Id<T>) -> Result<Option<T>> {
-        self.manifest.require(T::NAME, Some(T::codec_id()))?;
+        self.manifest
+            .require(T::NAME, Some(&crate::field::schema::<T>()?))?;
         self.get_raw(T::NAME, id.raw())?
             .map(|r| T::decode(&r.body))
             .transpose()
@@ -199,8 +200,10 @@ impl RemoteSnapshot {
         after: Option<u64>,
         limit: usize,
     ) -> Result<Vec<Id<S>>> {
-        self.manifest.require(S::NAME, Some(S::codec_id()))?;
-        self.manifest.require(T::NAME, Some(T::codec_id()))?;
+        self.manifest
+            .require(S::NAME, Some(&crate::field::schema::<S>()?))?;
+        self.manifest
+            .require(T::NAME, Some(&crate::field::schema::<T>()?))?;
         let prefix = manifest::relation(S::NAME, field, T::NAME, target.raw())?;
         Ok(self
             .merge(&prefix, after, limit)?

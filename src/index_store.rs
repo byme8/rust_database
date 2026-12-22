@@ -6,6 +6,7 @@ use std::path::Path;
 
 mod batch;
 pub(crate) use batch::Batch;
+mod fields;
 mod metadata;
 use metadata::{DELETED, Schema};
 mod changes;
@@ -48,6 +49,7 @@ impl Tables {
 }
 
 pub(crate) struct Mutation {
+    pub fields: crate::field::Keys,
     pub delete: bool,
     pub name: &'static str,
     pub id: u64,
@@ -90,6 +92,7 @@ impl IndexStore {
         tx.open_table(CHANGES)?;
         tx.open_table(export::LINKS)?;
         relations::initialize(&tx)?;
+        fields::initialize(&tx)?;
         for name in std::iter::once("").chain(schema.keys().map(String::as_str)) {
             let t = Tables::new(name);
             tx.open_table(t.locations())?;
@@ -167,6 +170,7 @@ impl IndexStore {
             }
         }
         relations::apply(&tx, writes, next)?;
+        fields::apply(&tx, writes, next)?;
         metadata::finalize(&tx, next)?;
         let mut history = tx.open_table(export::LINKS)?;
         for write in writes {

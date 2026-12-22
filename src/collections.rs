@@ -7,6 +7,7 @@ use std::{any::TypeId, collections::HashMap, marker::PhantomData, path::Path, sy
 /// NAME is the durable namespace. Keep it stable across builds and peers.
 pub trait Entity: Sized + 'static {
     const NAME: &'static str;
+    const INDEXES: &'static [crate::Index<Self>] = &[];
     /// Override for a stable codec identifier across Rust type renames.
     fn codec_id() -> &'static str {
         std::any::type_name::<Self>()
@@ -28,13 +29,14 @@ fn registered<T: Entity>(registry: &Registry) -> Result<()> {
 }
 
 pub struct Builder {
-    types: Vec<(&'static str, TypeId, &'static str)>,
+    types: Vec<(&'static str, TypeId, Result<String>)>,
     cache: usize,
 }
 
 impl Builder {
     pub fn collection<T: Entity>(mut self) -> Self {
-        self.types.push((T::NAME, TypeId::of::<T>(), T::codec_id()));
+        self.types
+            .push((T::NAME, TypeId::of::<T>(), crate::field::schema::<T>()));
         self
     }
     pub fn cache_bytes(mut self, bytes: usize) -> Self {
@@ -45,11 +47,8 @@ impl Builder {
         let mut registry = HashMap::new();
         let mut schema = std::collections::BTreeMap::new();
         for (name, ty, codec) in self.types {
-            schema.insert(name.to_owned(), codec.to_owned());
-            if codec.trim().is_empty()
-                || name.trim().is_empty()
-                || registry.insert(name, ty).is_some()
-            {
+            schema.insert(name.to_owned(), codec?);
+            if name.trim().is_empty() || registry.insert(name, ty).is_some() {
                 return Err("empty codec or invalid collection name".into());
             }
         }
@@ -88,6 +87,7 @@ impl Database {
             expected,
             body: body.to_vec(),
             links: vec![],
+            fields: vec![],
         }])
     }
     /// Stage typed mutations, then validate versions and publish one revision.
@@ -150,6 +150,7 @@ impl<T: Entity> Pending<'_, T> {
                 expected: None,
                 body: value.encode()?,
                 links: value.links(),
+                fields: crate::field::keys(value)?,
             })
             .map(crate::Id::new)
     }
@@ -172,6 +173,7 @@ impl<T: Entity> Pending<'_, T> {
             expected,
             body: value.encode()?,
             links: value.links(),
+            fields: crate::field::keys(value)?,
         });
         Ok(())
     }

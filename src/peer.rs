@@ -1,4 +1,5 @@
 //! In-process query peers sharing a durable source and independent read caches.
+mod fields;
 mod sync;
 use crate::{Result, cache::Cache, index_store::IndexStore};
 use std::{
@@ -56,8 +57,9 @@ pub struct CacheStats {
     pub used_bytes: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
+    Field(&'static str, Arc<[u8]>, u64, Option<u64>),
     Location(&'static str, u64, u64),
     Body(&'static str, u64, u64),
     Related(&'static str, crate::Link, u64, Option<u64>),
@@ -89,7 +91,16 @@ impl State {
         if !self.online {
             return Err("missing segment while offline".into());
         }
+        let extra = if let Key::Field(_, ref prefix, ..) = key {
+            prefix.len()
+        } else {
+            0
+        };
         let value = match key {
+            Key::Field(_, ref prefix, at, after) => {
+                self.stats.index_reads += 1;
+                Value::Page(self.source.field_page(prefix, at, after, PAGE_SIZE)?.into())
+            }
             Key::Location(name, id, at) => {
                 self.stats.index_reads += 1;
                 Value::Location(self.source.locate(name, id, at)?)
@@ -116,8 +127,11 @@ impl State {
             Value::Page(ids) => std::mem::size_of_val(ids.as_ref()),
             Value::Body(bytes) => bytes.len(),
         };
-        self.cache
-            .insert(key, value.clone(), size_of::<(Key, Value)>() + payload);
+        self.cache.insert(
+            key,
+            value.clone(),
+            size_of::<(Key, Value)>() + payload + extra,
+        );
         Ok(value)
     }
 }
@@ -142,15 +156,6 @@ impl Peer {
         state.advance()
     }
 
-    pub fn snapshot_at(&self, revision: u64) -> Result<Snapshot> {
-        if revision > self.0.lock().unwrap().revision {
-            return Err("future revision".into());
-        }
-        Ok(Snapshot {
-            peer: self.clone(),
-            revision,
-        })
-    }
     pub fn set_online(&self, online: bool) {
         self.0.lock().unwrap().online = online;
     }

@@ -94,6 +94,8 @@ let by_email = view.find_unique(User::email, "alex@example.org")?;
 assert_eq!(by_email.unwrap().id, user.id);
 ```
 
+For the implemented exact-match API see [named field indexes](collections.md#named-field-indexes). The following describes the proposed interface.
+
 get returns a versioned record or NotFound. find_unique returns an optional record. Both propagate storage errors. A missing segment never means an empty relationship.
 
 ## Share one screen query with the API service

@@ -144,8 +144,56 @@ Deleting a referenced record fails unless the same transaction removes all incom
 
 Commit times are nondecreasing Unix microseconds recorded in the same transaction. A lookup returns the latest revision at or before the requested time, including ties. Revision zero and commits made before timestamp support have no recorded time. Revision numbers give the exact order.
 
+## Named field indexes
+
+Declare each exact-match key on the entity. A unique key can have one live owner per collection. A regular key can match any number of IDs.
+
+```rust
+use rust_database::{Database, Entity, Index, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+struct Member { email: String, team: String }
+
+impl Entity for Member {
+    const NAME: &'static str = "members";
+    const INDEXES: &'static [Index<Self>] = &[
+        Index::unique("email", |m| m.email.to_ascii_lowercase().into_bytes()),
+        Index::new("team", |m| m.team.as_bytes().to_vec()),
+    ];
+    fn encode(&self) -> Result<Vec<u8>> { Ok(bincode::serialize(self)?) }
+    fn decode(bytes: &[u8]) -> Result<Self> { Ok(bincode::deserialize(bytes)?) }
+}
+
+# fn main() -> Result<()> {
+# let path = std::env::temp_dir().join(format!("index-doc-{}.redb", std::process::id()));
+# {
+let db = Database::builder().collection::<Member>().open(&path)?;
+let alex = db.collection::<Member>()?.create(0, &Member {
+    email: "Alex@example.org".into(), team: "reviewers".into(),
+})?;
+let view = db.peer(1024 * 1024)?.snapshot();
+let (id, member) = view.find_unique::<Member>("email", "alex@example.org")?.unwrap();
+assert_eq!(id, alex);
+assert_eq!(member.team, "reviewers");
+let page = view.lookup::<Member>("team", "reviewers", None, 20)?;
+assert_eq!(page, [alex]);
+let next = view.lookup::<Member>("team", "reviewers", page.last().copied(), 20)?;
+assert!(next.is_empty());
+# }
+# std::fs::remove_file(path)?;
+# Ok(())
+# }
+```
+
+Local, published and TCP snapshots expose the same methods. `lookup` returns ascending typed IDs after an exclusive cursor without reading record bodies. `find_unique` resolves the matching record, returns `None` on absence and rejects non-unique indexes. Queries compare bytes exactly. Apply the same normalization on writes and lookups. Each extractor produces one value, including the empty byte string. The encoded prefix including collection and index names must fit in 8,192 bytes.
+
+The writer releases previous claims before checking the final claims. Swaps and reuse after deletion work within one transaction. Duplicate claims abort the entire commit. A pinned snapshot retains its former memberships and owners.
+
+Index names and uniqueness are part of the stored schema. Reordering declarations is safe. Adding or removing an index requires migration and backfill. Changing extractor logic requires a new codec ID and migration because the database cannot compare function bodies. Range queries and automatic backfill remain future work.
+
 ## Remaining contract
 
-The [discussion API](discussions.md) implements typed IDs and references. Add durable schema versions, migrations, derived codecs and multiple named scalar indexes per collection. A relationship key must identify the target collection and ID as well as the source collection and field. Future remote commit messages must carry every affected collection and apply the complete batch before advancing visibility. The legacy Store replication API only handles byte records.
+The [discussion API](discussions.md) implements typed IDs and references. Add durable schema versions, migrations, derived codecs and range scans. A relationship key must identify the target collection and ID as well as the source collection and field. Future remote commit messages must carry every affected collection and apply the complete batch before advancing visibility. The legacy Store replication API only handles byte records.
 
 See the [collection acceptance tests](../tests/collections.rs) for isolation, offline reads, rollback and reopening with a different registration order.

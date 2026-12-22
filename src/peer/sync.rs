@@ -26,6 +26,11 @@ impl State {
                     {
                         Key::Page(name, group, next, cursor)
                     }
+                    Key::Field(name, ref prefix, r, cursor)
+                        if r == old && !changes.keys().any(|(n, _)| n == name) =>
+                    {
+                        Key::Field(name, prefix.clone(), next, cursor)
+                    }
                     Key::Related(name, link, r, cursor)
                         if r == old && !changes.keys().any(|(n, _)| n == name) =>
                     {
@@ -41,5 +46,17 @@ impl State {
         }
         self.revision = next;
         Ok(next)
+    }
+}
+
+impl super::Peer {
+    pub fn snapshot_at(&self, revision: u64) -> Result<super::Snapshot> {
+        if revision > self.0.lock().unwrap().revision {
+            return Err("future revision".into());
+        }
+        Ok(super::Snapshot {
+            peer: self.clone(),
+            revision,
+        })
     }
 }

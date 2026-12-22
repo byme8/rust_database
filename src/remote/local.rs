@@ -48,3 +48,23 @@ impl RemoteSnapshot {
         Ok(Self { client, manifest })
     }
 }
+
+impl RemoteSnapshot {
+    /// Exact match, ascending IDs and an exclusive cursor. Reads no bodies.
+    pub fn lookup<T: crate::Entity>(
+        &self,
+        index: &str,
+        value: impl AsRef<[u8]>,
+        after: Option<crate::Id<T>>,
+        limit: usize,
+    ) -> Result<Vec<crate::Id<T>>> {
+        self.manifest
+            .require(T::NAME, Some(&crate::field::schema::<T>()?))?;
+        let prefix = crate::field::prefix::<T>(index, value.as_ref())?;
+        Ok(self
+            .merge(&prefix, after.map(crate::Id::raw), limit)?
+            .into_iter()
+            .map(crate::Id::new)
+            .collect())
+    }
+}

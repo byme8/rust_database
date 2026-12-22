@@ -160,6 +160,8 @@ mod cache;
 mod index_store;
 mod peer;
 pub use peer::{CacheStats, Database, Peer, Record, Snapshot};
+mod field;
+pub use field::Index;
 mod collections;
 pub use collections::{
     Builder, Collection, Entity, Pending, RawCollection, ReadCollection, Transaction,
