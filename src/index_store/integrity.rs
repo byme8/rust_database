@@ -1,5 +1,8 @@
+mod floor;
+
 use super::{CHANGES, IndexStore, LOG, Tables, export::LINKS, relations::OUTGOING};
 use crate::Result;
+use floor::{Floor, Versions};
 use redb::{ReadableTable, TableDefinition};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -73,52 +76,66 @@ impl IndexStore {
     }
 
     pub(crate) fn verify(&self, names: &[&str]) -> Result<()> {
-        let tx = self.0.begin_read()?;
-        let mut changes = BTreeSet::new();
-        for row in tx.open_table(CHANGES)?.iter()? {
-            let (key, _) = row?;
-            let (revision, name, id) = key.value();
-            ensure(names.contains(&name), "change in an unknown collection")?;
-            changes.insert((revision, name.to_owned(), id));
-        }
+        let floor = self.floor()?;
+        let changes = self.changes()?;
+        let known = changes.iter().all(|c| names.contains(&c.1.as_str()));
+        ensure(known, "change in an unknown collection")?;
 
+        let tx = self.0.begin_read()?;
         let mut head = 0;
         for row in tx.open_table(LOG)?.iter()? {
             let (revision, id) = row?;
             head += 1;
             ensure(revision.value() == head, "revision gap")?;
             ensure(
-                names
-                    .iter()
-                    .any(|n| changes.contains(&(head, (*n).to_owned(), id.value()))),
+                head <= floor
+                    || names
+                        .iter()
+                        .any(|n| changes.contains(&(head, (*n).to_owned(), id.value()))),
                 "revision without its change",
             )?;
         }
         ensure(changes.iter().all(|c| c.0 <= head), "change after head")?;
 
+        let deleted = self.tombstones()?;
         let mut versions = BTreeSet::new();
         for name in names {
-            self.verify_collection(name, &mut versions)?;
+            self.verify_collection(name, floor, &deleted, &mut versions)?;
+        }
+        self.verify_fields(floor, &versions)?;
+        let survivors = Floor::new(floor, &versions)?;
+        for ((name, id), at) in deleted {
+            if at > floor {
+                versions.insert((at, name, id));
+            } else {
+                let stored = versions.iter().any(|v| v.1 == name && v.2 == id);
+                ensure(!stored, "forgotten record still stored")?;
+            }
         }
         ensure(versions == changes, "versions differ from the change log")?;
-        self.verify_links(&changes)
+        self.verify_links(&survivors, &changes)
     }
 
     fn verify_collection(
         &self,
         name: &str,
-        versions: &mut BTreeSet<(u64, String, u64)>,
+        floor: u64,
+        deleted: &BTreeMap<(String, u64), u64>,
+        versions: &mut Versions,
     ) -> Result<()> {
         let tx = self.0.begin_read()?;
         let tables = Tables::new(name);
         let mut keys = BTreeSet::new();
         let mut expected = BTreeMap::new();
         let mut last = None;
+        let mut groups = BTreeMap::new();
+        let mut own = Versions::new();
         for row in tx.open_table(tables.locations())?.iter()? {
             let (key, group) = row?;
             let ((id, revision), group) = (key.value(), group.value());
             keys.insert((id, revision));
-            versions.insert((revision, name.to_owned(), id));
+            own.insert((revision, name.to_owned(), id));
+            groups.insert(id, group);
             let previous = last.filter(|(i, _)| *i == id).map(|(_, g)| g);
             if previous != Some(group) {
                 if let Some(old) = previous {
@@ -132,16 +149,27 @@ impl IndexStore {
         for row in tx.open_table(tables.bodies())?.iter()? {
             bodies.insert(row?.0.value());
         }
+        for ((_, id), at) in deleted.iter().filter(|(k, at)| k.0 == name && **at > floor) {
+            let group = groups
+                .get(id)
+                .ok_or("integrity: deletion of a missing record")?;
+            expected.insert((*group, *id, *at), false);
+        }
+        let survivors = Floor::new(floor, &own)?;
+        versions.extend(own);
         let mut edges = BTreeMap::new();
         for row in tx.open_table(tables.edges())?.iter()? {
             let (key, active) = row?;
-            edges.insert(key.value(), active.value());
+            let ((group, id, revision), active) = (key.value(), active.value());
+            let revision = survivors.row_revision(name, id, revision, active)?;
+            let second = edges.insert((group, id, revision), active);
+            ensure(second.is_none(), "superseded group row still stored")?;
         }
         ensure(bodies == keys, "bodies differ from locations")?;
         ensure(edges == expected, "group index differs from locations")
     }
 
-    fn verify_links(&self, changes: &BTreeSet<(u64, String, u64)>) -> Result<()> {
+    fn verify_links(&self, survivors: &Floor, changes: &Versions) -> Result<()> {
         let history = self.link_history()?;
         ensure(
             history.keys().eq(changes.iter()),
@@ -151,9 +179,9 @@ impl IndexStore {
         let mut reverse = BTreeMap::new();
         for ((revision, name, id), links) in history {
             for (_, target, to) in &links {
-                let exists = changes
-                    .iter()
-                    .any(|(r, n, i)| *r <= revision && n == target && i == to);
+                let exists = changes.iter().any(|(r, n, i)| {
+                    (*r <= revision || revision <= survivors.at) && n == target && i == to
+                });
                 ensure(exists, "link to a missing record")?;
             }
             let old = current
@@ -176,8 +204,11 @@ impl IndexStore {
         for row in tx.open_table(REVERSE)?.iter()? {
             let (key, active) = row?;
             let (source, field, target, to, id, revision) = key.value();
+            let active = active.value();
+            let revision = survivors.row_revision(source, id, revision, active)?;
             let key = (source.into(), field.into(), target.into(), to, id, revision);
-            stored.insert(key, active.value());
+            let second = stored.insert(key, active);
+            ensure(second.is_none(), "superseded relation row still stored")?;
         }
         ensure(stored == reverse, "reverse index differs from link history")?;
 

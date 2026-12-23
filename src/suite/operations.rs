@@ -22,6 +22,7 @@ pub(super) enum Op {
     Trim(u64),
     ReopenWriter,
     ReopenPeer,
+    Forget(u64),
 }
 
 pub(super) fn write(collections: Vec<usize>) -> impl Strategy<Value = (Write, Expect)> {
@@ -69,5 +70,6 @@ pub(super) fn operation() -> impl Strategy<Value = Op> {
         1 => (0_u64..2000).prop_map(Op::Trim),
         1 => Just(Op::ReopenWriter),
         1 => Just(Op::ReopenPeer),
+        3 => any::<u64>().prop_map(Op::Forget),
     ]
 }

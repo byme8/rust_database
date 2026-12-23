@@ -3,6 +3,8 @@ mod concurrency;
 mod corruption;
 pub(crate) mod disk;
 mod failures;
+mod forgetting;
+mod forgotten;
 mod model;
 mod operations;
 mod publication;

@@ -90,7 +90,9 @@ pub(super) fn verify(db: &Database, path: &Path) -> Result<Report> {
         assert_eq!(old.revision, expected, "archive is not contiguous");
         assert_eq!(key.as_slice(), old.revision.to_be_bytes());
         assert_eq!(old.identity, head.identity);
-        verify_manifest(db, &blocks, &old)?;
+        if old.revision >= db.floor()? {
+            verify_manifest(db, &blocks, &old)?;
+        }
     }
     let reachable = blocks.seen.lock().unwrap().len();
     use std::io::Read;

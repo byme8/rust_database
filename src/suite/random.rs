@@ -1,7 +1,7 @@
 use super::{
     NAMES, NODE, RAW, Scratch, Storage, TAG, Tag,
     disk::SimulatedDisk,
-    model::{self, State, Write},
+    model::{self, State, View, Write},
     open,
     operations::{Expect, GROUPS, IDS, Op, operation, write},
     published,
@@ -103,10 +103,44 @@ impl World {
                 self.remote = None;
                 self.remote = Some(RemotePeer::connect(self.addr, &self.cache, 4096)?);
             }
+            Op::Forget(pick) => self.forget(pick)?,
         }
         let local = self.local.as_ref().unwrap();
         assert_eq!(local.sync()?, self.head());
         self.verify(&local.snapshot())
+    }
+
+    fn forget(&self, pick: u64) -> Result<()> {
+        let db = self.db.as_ref().unwrap();
+        db.publish(&self.segments)?;
+        let floor = db.floor()?;
+        let target = floor + pick % (self.head() - floor + 1);
+        assert_eq!(db.forget_before(target)?, target);
+        db.0.verify(&NAMES)?;
+        let fresh = db.peer(0)?;
+        for revision in target..=self.head() {
+            self.verify(&fresh.snapshot_at(revision)?)?;
+        }
+        Ok(())
+    }
+
+    fn verify_held(&self, view: &Snapshot) -> Result<()> {
+        if view.revision() >= self.db.as_ref().unwrap().floor()? {
+            return self.verify(view);
+        }
+        let state = &self.states[view.revision() as usize];
+        for collection in [RAW, NODE, TAG] {
+            for id in IDS {
+                match view.record(collection, id) {
+                    Ok(record) => {
+                        let expected = state.get(&(collection, id)).map(|r| r.version);
+                        assert_eq!(record.map(|r| r.version), expected);
+                    }
+                    Err(error) => assert_eq!(error.to_string(), "revision forgotten"),
+                }
+            }
+        }
+        Ok(())
     }
 
     fn head(&self) -> u64 {
@@ -117,7 +151,7 @@ impl World {
         let (db, remote) = (self.db.as_ref().unwrap(), self.remote.as_ref().unwrap());
         db.0.verify(&NAMES)?;
         for view in &self.held {
-            self.verify(view)?;
+            self.verify_held(view)?;
         }
         for view in &self.held_remote {
             self.verify(view)?;
