@@ -1,6 +1,6 @@
 use super::*;
 impl State {
-    pub(super) fn read(&mut self, key: Key) -> Result<Value> {
+    pub(super) fn read(&mut self, key: Key, snapshot: u64) -> Result<Value> {
         if let Some(value) = self.cache.get(&key) {
             return Ok(value);
         }
@@ -45,7 +45,7 @@ impl State {
             }
             Key::Body(name, id, version) => {
                 self.stats.body_reads += 1;
-                Value::Body(self.source.body(name, id, version)?.into())
+                Value::Body(self.source.body(name, id, version, snapshot)?.into())
             }
         };
         let payload = match &value {

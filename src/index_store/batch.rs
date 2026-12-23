@@ -1,4 +1,7 @@
-use super::{IndexStore, Mutation, Tables, lease::Held};
+use super::{
+    DELETED, IndexStore, Mutation, Tables,
+    lease::{Alone, Held},
+};
 use crate::Result;
 use redb::{ReadableTable, WriteTransaction};
 use std::{
@@ -13,10 +16,20 @@ thread_local! {
 
 impl IndexStore {
     pub(super) fn begin_write(&self) -> Result<Held<WriteTransaction>> {
-        if HELD.with_borrow(|held| held.contains(&std::ptr::from_ref(self))) {
-            return Err("nested write during ID allocation".into());
-        }
+        self.refuse_inside_transaction("nested write during ID allocation")?;
         self.0.begin_write()
+    }
+
+    pub(super) fn alone(&self) -> Result<Alone> {
+        self.refuse_inside_transaction("shrink inside a transaction")?;
+        self.0.alone()
+    }
+
+    fn refuse_inside_transaction(&self, message: &str) -> Result<()> {
+        if HELD.with_borrow(|held| held.contains(&std::ptr::from_ref(self))) {
+            return Err(message.into());
+        }
+        Ok(())
     }
 }
 
@@ -59,6 +72,12 @@ impl Batch {
                 let tx = self.writer.as_ref().unwrap();
                 let table = tx.open_table(Tables::new(name).locations())?;
                 let stored = table.last()?.map_or(0, |(key, _)| key.value().0);
+                let tombstones = tx.open_table(DELETED)?;
+                let deleted = tombstones
+                    .range((name, 0)..=(name, u64::MAX))?
+                    .next_back()
+                    .transpose()?
+                    .map_or(0, |(key, _)| key.value().1);
                 let staged = self
                     .writes
                     .iter()
@@ -66,7 +85,7 @@ impl Batch {
                     .map(|w| w.id)
                     .max()
                     .unwrap_or(0);
-                stored.max(staged)
+                stored.max(deleted).max(staged)
             }
         };
         last.checked_add(1)

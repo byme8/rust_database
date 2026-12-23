@@ -1,12 +1,18 @@
 mod client;
+#[cfg(feature = "tls")]
 mod commands;
 mod eviction;
 mod feed;
+#[cfg(not(feature = "tls"))]
+mod plain;
 use super::{Blocks, Disk, digest};
-use crate::Result;
+use crate::{Result, transport::Socket};
 pub(crate) use client::Client;
-use commands::Handler;
+#[cfg(feature = "tls")]
+use commands::Secure;
 pub(crate) use feed::Frame;
+#[cfg(not(feature = "tls"))]
+use plain::Secure;
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
@@ -35,24 +41,19 @@ fn configure(stream: &TcpStream) -> Result<()> {
     Ok(())
 }
 
-fn serve(
-    stream: TcpStream,
-    disk: &Disk,
-    stop: &AtomicBool,
-    tls: Option<&Arc<rustls::ServerConfig>>,
-    handler: Option<&Handler>,
-) -> Result<()> {
+fn serve(stream: TcpStream, disk: &Disk, stop: &AtomicBool, secure: Option<&Secure>) -> Result<()> {
     configure(&stream)?;
-    let mut stream = crate::transport::accept(stream, tls)?;
+    let mut stream: Socket = match secure {
+        Some(secure) => secure.accept(stream)?,
+        None => Box::new(stream),
+    };
     let mut request = [0; 33];
     stream.read_exact(&mut request)?;
-    let result = match request[0] {
-        3 if tls.is_some() => {
-            return commands::respond(stream, request, handler.ok_or("read only")?);
-        }
-        2 => return feed::send(stream, disk, stop, request),
-        0 => disk.head(),
-        1 => disk.get(request[1..].try_into()?),
+    let result = match (request[0], secure) {
+        (3, Some(secure)) => return secure.respond(stream, request),
+        (2, _) => return feed::send(stream, disk, stop, request),
+        (0, _) => disk.head(),
+        (1, _) => disk.get(request[1..].try_into()?),
         _ => return Err("unknown request".into()),
     };
     let Ok(data) = result else {
@@ -74,14 +75,9 @@ pub struct SegmentServer {
 
 impl SegmentServer {
     pub fn start(path: &Path) -> Result<Self> {
-        Self::listen(LOCAL, path, None, None)
+        Self::listen(LOCAL, path, None)
     }
-    fn listen(
-        bind: SocketAddr,
-        path: &Path,
-        tls: Option<Arc<rustls::ServerConfig>>,
-        handler: Option<Handler>,
-    ) -> Result<Self> {
+    fn listen(bind: SocketAddr, path: &Path, secure: Option<Arc<Secure>>) -> Result<Self> {
         let disk = Disk::open(path)?;
         let listener = TcpListener::bind(bind)?;
         let addr = listener.local_addr()?;
@@ -104,10 +100,9 @@ impl SegmentServer {
                             }
                             let disk = disk.clone();
                             let stop = stopping.clone();
-                            let tls = tls.clone();
-                            let handler = handler.clone();
+                            let secure = secure.clone();
                             clients.push(thread::spawn(move || {
-                                let _ = serve(stream, &disk, &stop, tls.as_ref(), handler.as_ref());
+                                let _ = serve(stream, &disk, &stop, secure.as_deref());
                             }));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,

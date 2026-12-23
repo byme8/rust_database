@@ -136,13 +136,15 @@ impl Snapshot {
     }
     pub(crate) fn read_record(&self, name: &'static str, id: u64) -> Result<Option<Record>> {
         let mut state = self.peer.0.lock().unwrap();
-        let Value::Location(location) = state.read(Key::Location(name, id, self.revision))? else {
+        let Value::Location(location) =
+            state.read(Key::Location(name, id, self.revision), self.revision)?
+        else {
             unreachable!()
         };
         let Some((group, version)) = location else {
             return Ok(None);
         };
-        let Value::Body(body) = state.read(Key::Body(name, id, version))? else {
+        let Value::Body(body) = state.read(Key::Body(name, id, version), self.revision)? else {
             unreachable!()
         };
         Ok(Some(Record {
@@ -188,7 +190,7 @@ impl Snapshot {
         let mut ids = Vec::new();
         while ids.len() < limit && after != Some(u64::MAX) {
             let key = key_for(after);
-            let Value::Page(page) = self.peer.0.lock().unwrap().read(key)? else {
+            let Value::Page(page) = self.peer.0.lock().unwrap().read(key, self.revision)? else {
                 unreachable!()
             };
             ids.extend(page.iter().take(limit - ids.len()).copied());

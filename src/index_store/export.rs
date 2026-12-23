@@ -9,7 +9,7 @@ use std::{fs::File, path::Path, time::Duration};
 
 pub(super) const LINKS: TableDefinition<(u64, &str, u64), &[u8]> =
     TableDefinition::new("segment_link_history");
-const ID: TableDefinition<u8, u128> = TableDefinition::new("segment_source_id");
+pub(super) const ID: TableDefinition<u8, u128> = TableDefinition::new("segment_source_id");
 const SLICE: Duration = Duration::from_millis(20);
 
 impl IndexStore {

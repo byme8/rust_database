@@ -33,6 +33,7 @@ type Query<K, V> = Box<dyn Fn(u64) -> Result<Vec<(K, V)>> + Send>;
 #[must_use]
 pub struct Subscription<K, V> {
     head: Box<dyn Fn() -> Result<u64> + Send>,
+    floor: Box<dyn Fn() -> Result<u64> + Send>,
     query: Query<K, V>,
     revision: u64,
     rows: Vec<(K, V)>,
@@ -56,6 +57,7 @@ impl<K: Eq + Hash + Clone, V: PartialEq + Clone> Subscription<K, V> {
     fn new(
         max_lag: u64,
         head: impl Fn() -> Result<u64> + Send + 'static,
+        floor: impl Fn() -> Result<u64> + Send + 'static,
         query: impl Fn(u64) -> Result<Vec<(K, V)>> + Send + 'static,
     ) -> Result<Self> {
         if max_lag == 0 {
@@ -65,6 +67,7 @@ impl<K: Eq + Hash + Clone, V: PartialEq + Clone> Subscription<K, V> {
         let rows = validated(query(revision)?)?;
         Ok(Self {
             head: Box::new(head),
+            floor: Box::new(floor),
             query: Box::new(query),
             revision,
             rows,
@@ -105,13 +108,16 @@ impl<K: Eq + Hash + Clone, V: PartialEq + Clone> Subscription<K, V> {
         }
         let head = (self.head)()?;
         if head.saturating_sub(self.revision) > self.max_lag {
-            self.rows.clear();
-            self.stale = true;
-            return Ok(Some(Event::ResyncRequired));
+            return Ok(Some(self.lapse()));
         }
         while self.revision < head {
             let revision = self.revision + 1;
-            let rows = validated((self.query)(revision)?)?;
+            let rows = match (self.query)(revision) {
+                Err(_) if (self.floor)().is_ok_and(|floor| revision < floor) => {
+                    return Ok(Some(self.lapse()));
+                }
+                rows => validated(rows?)?,
+            };
             let changes = diff(&self.rows, &rows);
             self.revision = revision;
             self.rows = rows;
@@ -120,6 +126,12 @@ impl<K: Eq + Hash + Clone, V: PartialEq + Clone> Subscription<K, V> {
             }
         }
         Ok(None)
+    }
+
+    fn lapse(&mut self) -> Event<K, V> {
+        self.rows.clear();
+        self.stale = true;
+        Event::ResyncRequired
     }
 }
 
@@ -180,10 +192,11 @@ impl Database {
         query: impl Fn(&Snapshot) -> Result<Vec<(K, V)>> + Send + 'static,
     ) -> Result<Subscription<K, V>> {
         let peer = self.peer(0)?;
-        let current = peer.clone();
+        let (current, source) = (peer.clone(), peer.clone());
         Subscription::new(
             max_lag,
             move || current.sync(),
+            move || source.floor(),
             move |r| query(&peer.snapshot_at(r)?),
         )
     }
@@ -196,10 +209,11 @@ impl Peer {
         query: impl Fn(&Snapshot) -> Result<Vec<(K, V)>> + Send + 'static,
     ) -> Result<Subscription<K, V>> {
         let peer = self.clone();
-        let current = peer.clone();
+        let (current, source) = (peer.clone(), peer.clone());
         Subscription::new(
             max_lag,
             move || Ok(current.snapshot().revision()),
+            move || source.floor(),
             move |r| query(&peer.snapshot_at(r)?),
         )
     }
@@ -216,6 +230,7 @@ impl RemotePeer {
         Subscription::new(
             max_lag,
             move || Ok(current.snapshot().revision()),
+            || Ok(0),
             move |r| query(&peer.snapshot_at(r)?),
         )
     }

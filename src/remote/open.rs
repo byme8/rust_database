@@ -1,5 +1,7 @@
 use super::{RemotePeer, UPDATE_REQUIRED};
-use crate::{Builder, Credentials, Result, manifest::Manifest, schema::Readable, segments::Client};
+#[cfg(feature = "tls")]
+use crate::Credentials;
+use crate::{Builder, Result, manifest::Manifest, schema::Readable, segments::Client};
 use std::{
     io::{Error, ErrorKind},
     net::SocketAddr,
@@ -15,6 +17,7 @@ impl Builder {
         RemotePeer::online(client, self.readable()?)
     }
 
+    #[cfg(feature = "tls")]
     pub fn connect_tls(
         self,
         addr: SocketAddr,
@@ -40,6 +43,7 @@ impl RemotePeer {
         Self::online(Client::open(addr, path, bytes)?, Vec::new())
     }
 
+    #[cfg(feature = "tls")]
     pub fn connect_tls(
         addr: SocketAddr,
         path: &Path,

@@ -95,7 +95,7 @@ impl Database {
 
     /// Page whole committed revisions in ascending order, without reading bodies.
     pub fn changes_since(&self, after: u64, limit: usize) -> Result<Vec<CommitChanges>> {
-        let tx = self.0.read_at(after)?;
+        let tx = self.0.read_remaining(after)?;
         let mut result: Vec<CommitChanges> = Vec::new();
         if limit == 0 || after == u64::MAX {
             return Ok(result);
@@ -143,7 +143,7 @@ impl Database {
         after: u64,
         limit: usize,
     ) -> Result<Vec<Version>> {
-        let tx = self.0.read_at(after)?;
+        let tx = self.0.read_remaining(after)?;
         let mut result = Vec::new();
         if limit == 0 || after == u64::MAX {
             return Ok(result);

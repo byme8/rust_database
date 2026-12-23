@@ -13,4 +13,7 @@ cargo fmt --check
 cargo lint
 cargo build
 cargo test
+cargo clippy --all-targets --no-default-features -- -D warnings
+cargo build --no-default-features
+cargo test --no-default-features
 cargo build --release

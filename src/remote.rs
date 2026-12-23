@@ -26,6 +26,7 @@ pub struct RemotePeer {
 }
 
 impl RemotePeer {
+    #[cfg(feature = "tls")]
     pub fn submit(&self, id: u128, command: &[u8]) -> Result<crate::Receipt<Vec<u8>>> {
         self.client
             .submit(self.snapshot().manifest.identity, id, command)

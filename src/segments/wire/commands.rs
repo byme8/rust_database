@@ -1,23 +1,44 @@
 use super::{Client, LOCAL, SegmentServer};
 use crate::{
-    Credentials, Database, MAX_RECORD, Receipt, Result, Transaction, manifest::Manifest,
-    segments::Disk, transport::Socket,
+    Credentials, Database, MAX_RECORD, Receipt, Result, Transaction,
+    manifest::Manifest,
+    segments::Disk,
+    transport::{ServerTls, Socket},
 };
 use std::{
     io::{Read, Write},
-    net::SocketAddr,
+    net::{SocketAddr, TcpStream},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Mutex,
 };
 
-pub(super) type Handler = Arc<dyn Fn(u128, u128, &[u8]) -> Result<Receipt<Vec<u8>>> + Send + Sync>;
+type Handler = Box<dyn Fn(u128, u128, &[u8]) -> Result<Receipt<Vec<u8>>> + Send + Sync>;
+
+pub(super) struct Secure {
+    tls: ServerTls,
+    handler: Option<Handler>,
+}
+
+impl Secure {
+    pub fn accept(&self, stream: TcpStream) -> Result<Socket> {
+        self.tls.accept(stream)
+    }
+
+    pub fn respond(&self, socket: Socket, header: [u8; 33]) -> Result<()> {
+        respond(socket, header, self.handler.as_ref().ok_or("read only")?)
+    }
+}
 
 impl SegmentServer {
     pub fn start_tls(path: &Path, credentials: Credentials) -> Result<Self> {
         Self::start_tls_on(LOCAL, path, credentials)
     }
     pub fn start_tls_on(bind: SocketAddr, path: &Path, credentials: Credentials) -> Result<Self> {
-        Self::listen(bind, path, Some(credentials.server()?), None)
+        let secure = Secure {
+            tls: credentials.server()?,
+            handler: None,
+        };
+        Self::listen(bind, path, Some(secure.into()))
     }
     /// Every certificate accepted by this listener has full read and command access.
     pub fn writer(
@@ -40,7 +61,7 @@ impl SegmentServer {
         let identity = Manifest::decode(&Disk::open(path)?.head()?)?.identity;
         let dir = path.to_owned();
         let lock = Mutex::new(());
-        let handler: Handler = Arc::new(move |source, id, body| {
+        let handler: Handler = Box::new(move |source, id, body| {
             if source != identity {
                 return Err("foreign database".into());
             }
@@ -49,7 +70,11 @@ impl SegmentServer {
             db.publish(&dir)?;
             Ok(receipt)
         });
-        Self::listen(bind, path, Some(tls), Some(handler))
+        let secure = Secure {
+            tls,
+            handler: Some(handler),
+        };
+        Self::listen(bind, path, Some(secure.into()))
     }
 }
 fn read_body(s: &mut Socket) -> Result<Vec<u8>> {
@@ -63,7 +88,7 @@ fn read_body(s: &mut Socket) -> Result<Vec<u8>> {
     s.read_exact(&mut body)?;
     Ok(body)
 }
-pub(super) fn respond(mut socket: Socket, header: [u8; 33], handler: &Handler) -> Result<()> {
+fn respond(mut socket: Socket, header: [u8; 33], handler: &Handler) -> Result<()> {
     let identity = u128::from_be_bytes(header[1..17].try_into()?);
     let id = u128::from_be_bytes(header[17..].try_into()?);
     let command = read_body(&mut socket)?;

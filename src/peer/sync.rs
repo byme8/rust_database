@@ -50,6 +50,11 @@ impl State {
 }
 
 impl super::Peer {
+    pub(crate) fn floor(&self) -> Result<u64> {
+        let source = self.0.lock().unwrap().source.clone();
+        source.floor()
+    }
+
     pub fn snapshot_at(&self, revision: u64) -> Result<super::Snapshot> {
         if revision > self.0.lock().unwrap().revision {
             return Err("future revision".into());

@@ -8,10 +8,18 @@ publish = false
 members = ["derive"]
 exclude = ["demo"]
 
+[features]
+default = ["tls"]
+tls = ["dep:rustls"]
+
+[[test]]
+name = "secure"
+required-features = ["tls"]
+
 [dependencies]
 rust_database_derive = { path = "derive" }
 redb = "3"
-rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 bincode = "1.3"

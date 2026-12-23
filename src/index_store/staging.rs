@@ -1,4 +1,4 @@
-use super::{export::LINKS, fields, relations};
+use super::{export::LINKS, fields, migration::PROGRESS, relations};
 use crate::Result;
 use redb::{
     MultimapTableDefinition, MultimapTableHandle, TableDefinition, TableHandle, WriteTransaction,
@@ -23,7 +23,7 @@ where
 {
     fn swap(&self, live: &str, phase: Phase) -> Result<()> {
         let saved = format!("migration_saved_{live}");
-        let shadow = format!("migration_shadow_{live}");
+        let shadow = shadow(live);
         match phase {
             Phase::Prepare { resume } => {
                 (self.rename)(live, &saved)?;
@@ -42,6 +42,32 @@ where
     }
 }
 
+const SHADOW: &str = "migration_shadow_";
+
+fn shadow(live: &str) -> String {
+    format!("{SHADOW}{live}")
+}
+
+pub(super) fn live_name(table: &str) -> &str {
+    table.strip_prefix(SHADOW).unwrap_or(table)
+}
+
+fn field_tables() -> [&'static str; 3] {
+    [
+        fields::VALUES.name(),
+        fields::UNIQUE.name(),
+        fields::EDGES.name(),
+    ]
+}
+
+fn relation_tables() -> [&'static str; 3] {
+    [
+        relations::INCOMING.name(),
+        relations::REVERSE.name(),
+        LINKS.name(),
+    ]
+}
+
 fn table(name: &str) -> TableDefinition<'_, u8, u8> {
     TableDefinition::new(name)
 }
@@ -55,6 +81,15 @@ fn initialize(tx: &WriteTransaction) -> Result<()> {
     relations::initialize(tx)
 }
 
+pub(super) fn discard(tx: &WriteTransaction) -> Result<()> {
+    for live in field_tables().into_iter().chain(relation_tables()) {
+        tx.delete_table(table(&shadow(live)))?;
+    }
+    tx.delete_multimap_table(multimap(&shadow(relations::OUTGOING.name())))?;
+    tx.open_table(PROGRESS)?.remove(0)?;
+    Ok(())
+}
+
 pub(super) fn swap(tx: &WriteTransaction, phase: Phase, relations: bool) -> Result<()> {
     if let Phase::Prepare { .. } = phase {
         initialize(tx)?;
@@ -66,19 +101,11 @@ pub(super) fn swap(tx: &WriteTransaction, phase: Phase, relations: bool) -> Resu
             Ok(())
         },
     };
-    for live in [
-        fields::VALUES.name(),
-        fields::UNIQUE.name(),
-        fields::EDGES.name(),
-    ] {
+    for live in field_tables() {
         tables.swap(live, phase)?;
     }
     if relations {
-        for live in [
-            relations::INCOMING.name(),
-            relations::REVERSE.name(),
-            LINKS.name(),
-        ] {
+        for live in relation_tables() {
             tables.swap(live, phase)?;
         }
         let multimaps = Renames {

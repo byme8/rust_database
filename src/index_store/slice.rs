@@ -1,5 +1,6 @@
 use super::{
-    CHANGES, DELETED, IndexStore, Tables, export::LINKS, fields, location, relations::OUTGOING,
+    CHANGES, DELETED, IndexStore, Tables, export::LINKS, fields, forget, location,
+    relations::OUTGOING,
 };
 use crate::{Result, schema::Schema};
 use redb::ReadTransaction;
@@ -9,6 +10,8 @@ use std::{
 };
 
 const MAX_BYTES: usize = 8 << 20;
+pub(super) const OVERTAKEN: &str =
+    "publication is older than the forgotten history: publish to a new directory";
 
 pub(super) type Position = (u64, String, u64);
 type Links = Vec<(String, String, u64)>;
@@ -31,6 +34,7 @@ pub(super) struct Change {
 pub(super) struct Scope<'a> {
     pub after: u64,
     pub end: u64,
+    pub oldest: u64,
     pub latest_only: bool,
     pub schema: &'a Schema,
 }
@@ -48,6 +52,7 @@ impl IndexStore {
         budget: Duration,
     ) -> Result<Slice> {
         let tx = self.0.begin_read()?;
+        forget::require(&tx, scope.oldest, OVERTAKEN)?;
         let started = Instant::now();
         let mut changes = Vec::new();
         let mut bytes = 0;

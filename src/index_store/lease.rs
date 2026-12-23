@@ -1,30 +1,15 @@
-use super::{
-    beacon::{self, Beacon},
-    creation::create_atomically,
-};
+use super::shareable::{Shareable, Validate};
 use crate::Result;
 use redb::{Database, ReadTransaction, ReadableDatabase, WriteTransaction};
 use std::{
-    fs::{self, File, TryLockError},
     ops::Deref,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Condvar, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
 
-const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
-const RETRY: Duration = Duration::from_millis(5);
 const HANDOVER: Duration = Duration::from_millis(20);
-
-type Validate = Box<dyn Fn(&Database) -> Result<()> + Send + Sync>;
-
-struct Shareable {
-    path: PathBuf,
-    cache: usize,
-    lock: File,
-    beacon: Beacon,
-}
 
 #[derive(Default)]
 struct State {
@@ -32,8 +17,11 @@ struct State {
     users: usize,
     writers: usize,
     wanted: bool,
+    alone: bool,
     released: Option<Instant>,
 }
+
+type CanWait = fn(&State) -> bool;
 
 pub(super) struct Shared {
     file: Option<Shareable>,
@@ -59,21 +47,9 @@ impl Lease {
     }
 
     pub fn shared(path: &Path, cache: usize) -> Result<Self> {
-        let mut name = path.file_name().ok_or("invalid database path")?.to_owned();
-        name.push(".lock");
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path.with_file_name(name))?;
+        let lock = Shareable::lock_file(path)?;
         let shared = Arc::new_cyclic(|owner| Shared {
-            file: Some(Shareable {
-                path: path.to_owned(),
-                cache,
-                lock,
-                beacon: Beacon::start(owner.clone()),
-            }),
+            file: Some(Shareable::new(path, cache, lock, owner.clone())),
             state: Mutex::default(),
             changed: Condvar::new(),
             validate: OnceLock::new(),
@@ -86,16 +62,27 @@ impl Lease {
     }
 
     pub fn begin_read(&self) -> Result<Held<ReadTransaction>> {
-        let hold = Hold::new(&self.0, |s| s.wanted && s.writers == 0)?;
+        let hold = Hold::new(&self.0, |s| s.writers == 0)?;
         let tx = hold.db().begin_read()?;
         Ok(Held { tx, _hold: hold })
     }
 
     pub fn begin_write(&self) -> Result<Held<WriteTransaction>> {
-        let mut hold = Hold::new(&self.0, |s| s.wanted)?;
+        let mut hold = Hold::new(&self.0, |_| true)?;
         let tx = hold.db().begin_write()?;
         hold.start_writing();
         Ok(Held { tx, _hold: hold })
+    }
+
+    pub fn file(&self) -> Result<&Shareable> {
+        Ok(self.0.file.as_ref().ok_or("database without a file")?)
+    }
+
+    pub fn alone(&self) -> Result<Alone> {
+        Ok(Alone {
+            db: Some(self.0.take()?),
+            owner: self.0.clone(),
+        })
     }
 }
 
@@ -114,33 +101,42 @@ impl Shared {
             state.db = None;
             state.wanted = false;
             state.released = Some(Instant::now());
-            let _ = file.lock.unlock();
+            file.unlock();
             self.changed.notify_all();
         }
     }
 
-    fn enter(&self, must_yield: fn(&mut State) -> bool) -> Result<Arc<Database>> {
+    fn enter(&self, can_wait: CanWait) -> Result<Arc<Database>> {
         let state = self.state.lock().unwrap();
-        let (mut state, _) = self
+        let (state, _) = self
             .changed
-            .wait_timeout_while(state, HANDOVER, must_yield)
+            .wait_timeout_while(state, HANDOVER, |s| s.wanted && can_wait(s))
             .unwrap();
-        if state.db.is_none() {
-            let file = self.file.as_ref().ok_or("closed database")?;
-            if let Some(released) = state.released.take() {
-                thread::sleep(HANDOVER.saturating_sub(released.elapsed()));
-            }
-            file.wait_for_lock()?;
-            match file.open(self.validate.get()) {
-                Ok(db) => state.db = Some(Arc::new(db)),
-                Err(error) => {
-                    let _ = file.lock.unlock();
-                    return Err(error);
-                }
+        let mut state = self
+            .changed
+            .wait_while(state, |s| s.alone && can_wait(s))
+            .unwrap();
+        let db = self.opened(&mut state)?;
+        state.users += 1;
+        Ok(db)
+    }
+
+    fn opened(&self, state: &mut State) -> Result<Arc<Database>> {
+        if let Some(db) = &state.db {
+            return Ok(db.clone());
+        }
+        let file = self.file.as_ref().ok_or("closed database")?;
+        if let Some(released) = state.released.take() {
+            thread::sleep(HANDOVER.saturating_sub(released.elapsed()));
+        }
+        file.wait_for_lock()?;
+        match file.open(self.validate.get()) {
+            Ok(db) => Ok(state.db.insert(Arc::new(db)).clone()),
+            Err(error) => {
+                file.unlock();
+                Err(error)
             }
         }
-        state.users += 1;
-        Ok(state.db.clone().unwrap())
     }
 
     fn leave(&self, writing: bool) {
@@ -149,7 +145,37 @@ impl Shared {
         state.writers -= usize::from(writing);
         if state.users == 0 {
             self.release(&mut state);
+            self.changed.notify_all();
         }
+    }
+
+    fn take(&self) -> Result<Database> {
+        let state = self.state.lock().unwrap();
+        let mut state = self.changed.wait_while(state, |s| s.alone).unwrap();
+        state.alone = true;
+        let mut state = self.changed.wait_while(state, |s| s.users > 0).unwrap();
+        let only = self.opened(&mut state).and_then(|db| {
+            state.db = None;
+            Arc::into_inner(db).ok_or_else(|| "database still in use".into())
+        });
+        if only.is_err() {
+            state.alone = false;
+            self.changed.notify_all();
+        }
+        only
+    }
+
+    fn give_back(&self, db: Option<Database>) {
+        let mut state = self.state.lock().unwrap();
+        state.db = db.map(Arc::new);
+        if state.db.is_none()
+            && let Some(file) = &self.file
+        {
+            state.released = Some(Instant::now());
+            file.unlock();
+        }
+        state.alone = false;
+        self.changed.notify_all();
     }
 }
 
@@ -161,41 +187,6 @@ impl Drop for Shared {
     }
 }
 
-impl Shareable {
-    fn wait_for_lock(&self) -> Result<()> {
-        let deadline = Instant::now() + BUSY_TIMEOUT;
-        loop {
-            match self.lock.try_lock() {
-                Ok(()) => return self.beacon.advertise(&self.lock),
-                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    beacon::signal(&self.lock);
-                    thread::sleep(RETRY);
-                }
-                Err(TryLockError::WouldBlock) => {
-                    return Err("database busy in another instance".into());
-                }
-                Err(TryLockError::Error(error)) => return Err(error.into()),
-            }
-        }
-    }
-
-    fn open(&self, validate: Option<&Validate>) -> Result<Database> {
-        if fs::metadata(&self.path).map_or(0, |m| m.len()) == 0 {
-            if validate.is_some() {
-                return Err("database file disappeared".into());
-            }
-            create_atomically(&self.path)?;
-        }
-        let db = Database::builder()
-            .set_cache_size(self.cache)
-            .open(&self.path)?;
-        if let Some(validate) = validate {
-            validate(&db)?;
-        }
-        Ok(db)
-    }
-}
-
 struct Hold {
     owner: Arc<Shared>,
     db: Option<Arc<Database>>,
@@ -203,15 +194,16 @@ struct Hold {
 }
 
 impl Hold {
-    fn new(owner: &Arc<Shared>, must_yield: fn(&mut State) -> bool) -> Result<Self> {
+    fn new(owner: &Arc<Shared>, can_wait: CanWait) -> Result<Self> {
         Ok(Self {
-            db: Some(owner.enter(must_yield)?),
+            db: Some(owner.enter(can_wait)?),
             owner: owner.clone(),
             writing: false,
         })
     }
     fn start_writing(&mut self) {
         self.owner.state.lock().unwrap().writers += 1;
+        self.owner.changed.notify_all();
         self.writing = true;
     }
     fn db(&self) -> &Database {
@@ -241,5 +233,22 @@ impl<T> Deref for Held<T> {
 impl Held<WriteTransaction> {
     pub fn commit(self) -> Result<()> {
         Ok(self.tx.commit()?)
+    }
+}
+
+pub(super) struct Alone {
+    owner: Arc<Shared>,
+    pub db: Option<Database>,
+}
+
+impl Alone {
+    pub fn file(&self) -> Result<&Shareable> {
+        Ok(self.owner.file.as_ref().ok_or("database without a file")?)
+    }
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        self.owner.give_back(self.db.take());
     }
 }

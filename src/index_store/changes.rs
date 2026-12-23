@@ -1,10 +1,17 @@
-use super::{CHANGES, IndexStore, Tables, location};
+use super::{
+    CHANGES, IndexStore, Tables,
+    forget::{FLOOR, floor},
+    location,
+};
 use crate::Result;
 use std::collections::HashMap;
 type Changes = HashMap<(String, u64), Vec<u64>>;
 impl IndexStore {
     pub(crate) fn changed_since(&self, old: u64, next: u64) -> Result<Option<Changes>> {
-        let tx = self.read_at(next)?;
+        let tx = self.read_remaining(next)?;
+        if old < floor(&tx.open_table(FLOOR)?)? {
+            return Ok(None);
+        }
         let mut touched = Changes::new();
         for (n, row) in tx
             .open_table(CHANGES)?

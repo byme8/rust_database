@@ -210,4 +210,5 @@ pub fn decode_previous<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T>
 mod delete;
 pub use delete::DeletePlan;
 mod transport;
+#[cfg(feature = "tls")]
 pub use transport::Credentials;

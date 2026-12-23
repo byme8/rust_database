@@ -50,7 +50,9 @@ impl Snapshot {
         let mut rows = Vec::new();
         while rows.len() < limit {
             let key = Key::Ordered(Arc::new((w.start.clone(), w.end.clone())), self.revision);
-            let super::Value::Ordered(page) = self.peer.0.lock().unwrap().read(key)? else {
+            let super::Value::Ordered(page) =
+                self.peer.0.lock().unwrap().read(key, self.revision)?
+            else {
                 unreachable!()
             };
             for k in page.iter().take(limit - rows.len()) {

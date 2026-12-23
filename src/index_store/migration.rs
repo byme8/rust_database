@@ -1,5 +1,7 @@
 use super::{
-    CHANGES, DELETED, LOG, Lease, Mutation, Tables, fields, head, location,
+    CHANGES, DELETED, LOG, Lease, Mutation, Tables, fields,
+    forget::{FLOOR, floor},
+    head, location,
     metadata::SCHEMA,
     relations,
     staging::{Phase, swap},
@@ -35,7 +37,8 @@ impl Registration {
     }
 }
 
-const PROGRESS: TableDefinition<u8, &[u8]> = TableDefinition::new("migration_progress_v1");
+pub(super) const PROGRESS: TableDefinition<u8, &[u8]> =
+    TableDefinition::new("migration_progress_v1");
 
 impl Builder {
     /// Rebuild declared field indexes in bounded steps. Returns true once active.
@@ -139,6 +142,7 @@ fn replay(
         }
         fields::apply(tx, writes, revision)
     };
+    let floor = floor(&tx.open_table(FLOOR)?)?;
     let changes = tx.open_table(CHANGES)?;
     let deletes = tx.open_table(DELETED)?;
     let mut revision = start;
@@ -150,7 +154,7 @@ fn replay(
             break;
         }
         if revision != r {
-            if revision.checked_add(1) != Some(r) {
+            if revision.checked_add(1) != Some(r) && r - 1 > floor {
                 return Err("migration change log gap".into());
             }
             stage(&writes, revision)?;
@@ -184,7 +188,7 @@ fn replay(
             links,
         });
     }
-    if revision != end {
+    if revision != end && end > floor {
         return Err("migration change log incomplete".into());
     }
     stage(&writes, revision)

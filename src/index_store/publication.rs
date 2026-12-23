@@ -1,7 +1,7 @@
 use super::{
-    IndexStore, LOG, fields, head,
+    IndexStore, LOG, fields, forget, head,
     metadata::TIMES,
-    slice::{Change, Position, Scope},
+    slice::{Change, OVERTAKEN, Position, Scope},
 };
 use crate::{
     Result,
@@ -26,6 +26,7 @@ pub(crate) struct Publication<'a> {
     after: u64,
     end: u64,
     target: u64,
+    oldest: u64,
     end_micros: Option<u64>,
     active: (u64, Option<u64>),
     position: Option<Position>,
@@ -36,6 +37,7 @@ impl<'a> Publication<'a> {
         let identity = store.identity()?;
         let existing = optional_head(disk.head())?;
         let schema = store.schema()?;
+        let published = existing.as_ref().map(|m| m.revision);
         let rebuild = existing.as_ref().is_some_and(|m| m.schema != schema);
         let bootstrap = existing.is_none() || rebuild;
         let mut manifest = existing.unwrap_or(Manifest {
@@ -55,6 +57,8 @@ impl<'a> Publication<'a> {
         if manifest.identity != identity || manifest.revision > target {
             return Err("foreign or newer publication".into());
         }
+        let oldest = published.unwrap_or(target);
+        forget::require(&tx, oldest, OVERTAKEN)?;
         let end_micros = tx.open_table(TIMES)?.get(target)?.map(|t| t.value());
         if rebuild {
             (manifest.base, manifest.recent) = (None, None);
@@ -69,6 +73,7 @@ impl<'a> Publication<'a> {
             after: if rebuild { 0 } else { manifest.revision },
             end: if rebuild { manifest.revision } else { target },
             target,
+            oldest,
             end_micros,
             active: (manifest.revision, manifest.commit_micros),
             position: None,
@@ -83,6 +88,7 @@ impl<'a> Publication<'a> {
         let scope = Scope {
             after: self.after,
             end: self.end,
+            oldest: self.oldest,
             latest_only: self.bootstrap,
             schema: &self.manifest.schema,
         };

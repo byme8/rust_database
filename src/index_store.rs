@@ -20,13 +20,17 @@ use metadata::DELETED;
 pub(crate) use metadata::MIGRATION_REQUIRED;
 pub(crate) use migration::Registration;
 mod changes;
+mod duplicate;
 mod export;
+mod forget;
 #[cfg(test)]
 mod integrity;
 mod pages;
 pub(crate) mod publication;
 mod relations;
 pub(crate) mod requests;
+mod shareable;
+mod shrink;
 mod slice;
 mod staging;
 
@@ -110,6 +114,7 @@ impl IndexStore {
         tx.open_table(CHANGES)?;
         relations::initialize(&tx)?;
         fields::initialize(&tx)?;
+        forget::initialize(&tx)?;
         for name in std::iter::once("").chain(schema.keys().map(String::as_str)) {
             let t = Tables::new(name);
             tx.open_table(t.locations())?;
@@ -126,6 +131,12 @@ impl IndexStore {
     }
 
     fn read_at(&self, at: u64) -> Result<Held<ReadTransaction>> {
+        let tx = self.read_remaining(at)?;
+        forget::require(&tx, at, "revision forgotten")?;
+        Ok(tx)
+    }
+
+    fn read_remaining(&self, at: u64) -> Result<Held<ReadTransaction>> {
         let tx = self.0.begin_read()?;
         if at > head(&tx.open_table(LOG)?)? {
             return Err("revision not yet available".into());
@@ -207,8 +218,8 @@ impl IndexStore {
         location(&tx.open_table(Tables::new(name).locations())?, id, at)
     }
 
-    pub(crate) fn body(&self, name: &str, id: u64, version: u64) -> Result<Vec<u8>> {
-        let tx = self.0.begin_read()?;
+    pub(crate) fn body(&self, name: &str, id: u64, version: u64, at: u64) -> Result<Vec<u8>> {
+        let tx = self.read_at(at)?;
         let bodies = tx.open_table(Tables::new(name).bodies())?;
         let value = bodies.get((id, version))?.ok_or("missing body version")?;
         Ok(value.value().to_vec())
