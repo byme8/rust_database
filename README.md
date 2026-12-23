@@ -299,6 +299,8 @@ Database::builder()
 
 Data migrations can still read and write `Task`. After they finish, its records are deleted once and the collection disappears from the open database. This fails with `record is still referenced` while a live record in another collection points at one of them, so move those references in the migration. Keep the struct and the `retire` line in the code: older files need them, and history still holds the old records.
 
+Keep every `.migration` and `.retire` line in the code. A build that does not declare a migration that already ran cannot open the file.
+
 ### What to expect
 
 - Layout and index changes run first, then data migrations in the order you declared them, then retirements.
@@ -395,6 +397,7 @@ Errors are boxed messages, not an enum.
 | `<name> is stored here: register it or retire it` | The file has a collection your builder does not mention |
 | `published data needs a newer version of this application` | The writer was upgraded. Update this reader |
 | `index <name> is not in this publication`, or `reference <name> …` | The writer has not published this index or reference yet. Update the writer |
+| `migration <name> ran on this file but is not declared here` | The file was used by a newer version. Update this application |
 | `<collection> <id>: <field> points at missing …` | You added `#[reference]`, but this record's target does not exist. Fix the record with the old code first |
 | `incompatible codec for <collection>` | This reader's struct differs from the published one. Update the reader |
 | Compile error: `<type>` does not describe its layout | Add `#[derive(Layout)]` to that type, or `#[opaque]` to the field |

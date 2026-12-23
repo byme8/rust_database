@@ -124,8 +124,14 @@ impl Builder {
                 return Err("empty codec or invalid collection name".into());
             }
         }
-        let store = IndexStore::open(path, self.cache, schema)?;
+        let store = IndexStore::open(path, self.cache, schema, self.declared())?;
         Ok(Database(Arc::new(store), Arc::new(registry)))
+    }
+
+    pub(crate) fn declared(&self) -> HashSet<String> {
+        let data = self.migrations.iter().map(|m| m.name.to_owned());
+        data.chain(self.retired.iter().map(|name| retirement(name)))
+            .collect()
     }
 
     fn without_retired(&self, db: Database) -> Database {

@@ -87,16 +87,52 @@ fn a_renamed_collection_keeps_its_data_and_its_history() -> Result<()> {
     drop((view, db));
 
     let db = new().open_or_migrate(&path, |step| panic!("ran again: {step:?}"))?;
-    drop(db);
-    let db = Database::builder()
-        .collection::<Note>()
-        .collection::<Ticket>()
-        .collection::<Task>()
-        .open(&path)?;
-    let peer = db.peer(0)?;
-    let tasks = |view: &Snapshot| view.collection::<Task>()?.ids(0, None, 10);
-    assert_eq!(tasks(&peer.snapshot())?, []);
-    assert_eq!(tasks(&peer.snapshot_at(copied_from)?)?, [1, 3]);
+    let before: Vec<_> = db
+        .changes_since(0, 100)?
+        .into_iter()
+        .filter(|commit| commit.revision <= copied_from)
+        .flat_map(|commit| commit.records)
+        .filter(|record| record.collection == "tasks")
+        .collect();
+    assert_eq!(before.len(), 4);
+    Ok(())
+}
+
+type Build<'a> = &'a dyn Fn() -> Builder;
+
+fn with_tasks() -> Builder {
+    old().collection::<Ticket>()
+}
+
+#[test]
+fn a_build_that_does_not_know_a_migration_cannot_use_the_file() -> Result<()> {
+    let files = Fixture::new()?;
+    let refusal = |name: &str| {
+        format!(
+            "migration {name} ran on this file but is not declared here: use the newer version of this application"
+        )
+    };
+    let knows_the_copy = || with_tasks().migration("tasks-to-tickets", copy);
+    let cases: [(&str, Build<'_>, Build<'_>); 2] = [
+        ("tasks-to-tickets", &with_tasks, &knows_the_copy),
+        ("retire:tasks", &knows_the_copy, &new),
+    ];
+    for (name, before, after) in cases {
+        let path = files.0.join(name.replace(':', "-"));
+        let running = before().open_or_migrate(&path, |_| {})?;
+        let upgraded = after().open_or_migrate(&path, |_| {})?;
+        let title = "late".into();
+        let late = running.collection::<Task>()?.create(0, &Task { title });
+        for error in [
+            late.err(),
+            before().open(&path).err(),
+            before().open_or_migrate(&path, |_| {}).err(),
+        ] {
+            let error = error.ok_or("an old build used the file")?;
+            assert_eq!(error.to_string(), refusal(name));
+        }
+        assert_eq!(upgraded.peer(0)?.snapshot().revision(), 0);
+    }
     Ok(())
 }
 
@@ -111,10 +147,8 @@ fn a_referenced_collection_is_not_retired() -> Result<()> {
         error.to_string(),
         "retiring tasks: record is still referenced"
     );
-    let db = Database::builder()
-        .collection::<Note>()
-        .collection::<Ticket>()
-        .collection::<Task>()
+    let db = with_tasks()
+        .migration("tasks-to-tickets", copy)
         .open(&path)?;
     let view = db.peer(0)?.snapshot();
     assert_eq!(view.collection::<Task>()?.ids(0, None, 10)?, [1, 3]);

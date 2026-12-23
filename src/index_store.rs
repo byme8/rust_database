@@ -2,8 +2,8 @@
 //! revision, so snapshots need only retain their revision number.
 use crate::{MAX_RECORD, Result};
 use lease::{Held, Lease};
-use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
-use std::path::Path;
+use redb::{ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use std::{collections::HashSet, path::Path};
 
 mod beacon;
 mod creation;
@@ -96,21 +96,26 @@ fn location(
 }
 
 impl IndexStore {
-    pub(crate) fn open(path: impl AsRef<Path>, cache_bytes: usize, schema: Schema) -> Result<Self> {
-        Self::prepare(Lease::shared(path.as_ref(), cache_bytes)?, schema)
+    pub(crate) fn open(
+        path: &Path,
+        cache_bytes: usize,
+        schema: Schema,
+        migrations: HashSet<String>,
+    ) -> Result<Self> {
+        Self::prepare(Lease::shared(path, cache_bytes)?, schema, migrations)
     }
 
     #[cfg(test)]
     pub(crate) fn prepare_schema(db: redb::Database, schema: Schema) -> Result<Self> {
-        Self::prepare(Lease::exclusive(db), schema)
+        Self::prepare(Lease::exclusive(db), schema, HashSet::new())
     }
 
-    fn prepare(lease: Lease, schema: Schema) -> Result<Self> {
+    fn prepare(lease: Lease, schema: Schema, migrations: HashSet<String>) -> Result<Self> {
         let tx = lease.begin_write()?;
+        ledger::reject_undeclared(&tx.open_table(ledger::APPLIED)?, &migrations)?;
         metadata::initialize(&tx, &schema)?;
         tx.open_table(LOG)?;
         tx.open_table(requests::RECEIPTS)?;
-        tx.open_table(ledger::APPLIED)?;
         tx.open_table(CHANGES)?;
         relations::initialize(&tx)?;
         fields::initialize(&tx)?;
@@ -122,7 +127,11 @@ impl IndexStore {
             tx.open_table(t.edges())?;
         }
         tx.commit()?;
-        lease.validate_on_reopen(Box::new(move |db| metadata::unchanged(db, &schema)));
+        lease.validate_on_reopen(Box::new(move |db| {
+            metadata::unchanged(db, &schema)?;
+            let applied = db.begin_read()?.open_table(ledger::APPLIED)?;
+            ledger::reject_undeclared(&applied, &migrations)
+        }));
         Ok(Self(lease))
     }
 

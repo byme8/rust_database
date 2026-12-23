@@ -42,10 +42,11 @@ fn references(stored: &str) -> impl Iterator<Item = &str> {
         .filter(|part| part.starts_with('R'))
 }
 
-pub(crate) fn references_changed(old: &Schema, new: &Schema) -> bool {
+pub(crate) fn links_may_differ(old: &Schema, new: &Schema) -> bool {
     old.iter().any(|(name, old)| {
         let new = new.get(name).map_or("", String::as_str);
-        !references(old).eq(references(new))
+        let has_references = references(new).next().is_some();
+        !references(old).eq(references(new)) || has_references && codec(old) != codec(new)
     })
 }
 

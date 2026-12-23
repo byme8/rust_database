@@ -5,7 +5,7 @@ use crate::{
 };
 use redb::{ReadableTable, TableDefinition};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -77,6 +77,21 @@ impl Database {
         tx.batch.commit()?;
         Ok(())
     }
+}
+
+pub(super) fn reject_undeclared(
+    applied: &impl ReadableTable<u64, (&'static str, u64, u64)>,
+    declared: &HashSet<String>,
+) -> Result<()> {
+    for AppliedMigration { name, .. } in list(applied)? {
+        if !declared.contains(&name) {
+            return Err(format!(
+                "migration {name} ran on this file but is not declared here: use the newer version of this application"
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 fn list(

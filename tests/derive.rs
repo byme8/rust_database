@@ -67,6 +67,21 @@ note!(
     }
 );
 
+#[derive(Entity, Serialize, Deserialize)]
+#[entity(name = "people")]
+struct Person {
+    name: String,
+}
+
+#[derive(Entity, Serialize, Deserialize)]
+#[entity(name = "teams")]
+struct Team {
+    name: String,
+}
+
+note!(owned_by_person, Note { owner: Option<Id<Person>> });
+note!(owned_by_team, Note { owner: Option<Id<Team>> });
+
 fn create<T: Entity>(path: &Path, value: &T) -> Result<()> {
     let db = Database::builder().collection::<T>().open(path)?;
     db.collection::<T>()?.create(0, value)?;
@@ -115,6 +130,18 @@ fn changed_enum_variants_need_a_new_version() -> Result<()> {
     let error = refusal::<new_first_variant::Note>(&path);
     assert_eq!(error.as_deref(), Some(FORGOTTEN));
     assert_eq!(refusal::<two_variants::Note>(&path), None);
+    Ok(())
+}
+
+#[test]
+fn an_id_of_another_collection_needs_a_new_version() -> Result<()> {
+    let files = Fixture::new()?;
+    let path = files.0.join("db");
+    let owner = Some(Id::new(1));
+    create(&path, &owned_by_person::Note { owner })?;
+    let error = refusal::<owned_by_team::Note>(&path);
+    assert_eq!(error.as_deref(), Some(FORGOTTEN));
+    assert_eq!(refusal::<owned_by_person::Note>(&path), None);
     Ok(())
 }
 

@@ -3,6 +3,7 @@ mod common;
 use common::Fixture;
 use rust_database::{
     Builder, Database, Entity, Id, MigrationProgress, PublishedSnapshot, Query, Reader, Result,
+    decode_previous,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -27,6 +28,32 @@ mod plain {
 struct Task {
     #[reference]
     project: Id<Project>,
+}
+
+mod optional {
+    use super::*;
+    #[derive(Entity, Serialize, Deserialize)]
+    #[entity(name = "tasks")]
+    pub struct Task {
+        #[reference]
+        pub project: Option<Id<Project>>,
+    }
+}
+
+mod required {
+    use super::*;
+    #[derive(Entity, Serialize, Deserialize)]
+    #[entity(name = "tasks", version = 2, upgrade = in_first_project)]
+    pub struct Task {
+        #[reference]
+        pub project: Id<Project>,
+    }
+
+    fn in_first_project(_: u32, body: &[u8]) -> Result<Task> {
+        let old: optional::Task = decode_previous(body)?;
+        let project = old.project.unwrap_or(Id::new(1));
+        Ok(Task { project })
+    }
 }
 
 fn unlinked() -> Builder {
@@ -135,6 +162,32 @@ fn removing_a_reference_releases_its_targets() -> Result<()> {
     }
     let db = unlinked().open_or_migrate(&path, |_| {})?;
     delete(&db, kept)?;
+    Ok(())
+}
+
+#[test]
+fn a_reference_filled_by_an_upgrade_is_linked() -> Result<()> {
+    let files = Fixture::new()?;
+    let path = files.0.join("db");
+    {
+        let db = Database::builder()
+            .collection::<Project>()
+            .collection::<optional::Task>()
+            .open(&path)?;
+        let name = "first".into();
+        db.collection::<Project>()?.create(0, &Project { name })?;
+        db.collection::<optional::Task>()?
+            .create(0, &optional::Task { project: None })?;
+    }
+    let db = Database::builder()
+        .collection::<Project>()
+        .collection::<required::Task>()
+        .open_or_migrate(&path, |_| {})?;
+    let first = Id::<Project>::new(1);
+    let related = Query::<required::Task>::related("project", first);
+    let page = related.ids(&db.peer(0)?.snapshot(), None, 10)?;
+    assert_eq!(page.rows, [Id::new(1)]);
+    assert_eq!(delete(&db, first), Err("record is still referenced".into()));
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-use crate::{Id, schema::FINGERPRINT_LENGTH};
+use crate::{Entity, Id, schema::FINGERPRINT_LENGTH};
 use sha2::{Digest, Sha256};
 use std::{
     any::TypeId,
@@ -131,8 +131,8 @@ impl<T: Layout, const N: usize> Layout for [T; N] {
     }
 }
 
-impl<T: 'static> Layout for Id<T> {
+impl<T: Entity> Layout for Id<T> {
     fn describe(shape: &mut Shape) {
-        shape.text("Id");
+        shape.text(&format!("Id<{}>", T::NAME));
     }
 }

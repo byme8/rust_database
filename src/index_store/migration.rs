@@ -1,7 +1,7 @@
 use super::{
     CHANGES, DELETED, LOG, Lease, Mutation, Tables, fields,
     forget::{FLOOR, floor},
-    head, location,
+    head, ledger, location,
     metadata::SCHEMA,
     relations,
     staging::{Phase, swap},
@@ -9,7 +9,7 @@ use super::{
 use crate::{
     Builder, Entity, Link, Result,
     field::{self, Keys},
-    schema::{self, Readable, Schema, codec, references_changed, reject_unversioned_change},
+    schema::{self, Readable, Schema, codec, links_may_differ, reject_unversioned_change},
 };
 use redb::{ReadableTable, TableDefinition, WriteTransaction};
 use std::{any::TypeId, collections::BTreeMap, path::Path};
@@ -68,6 +68,7 @@ impl Builder {
         }
         let lease = Lease::shared(path, self.cache)?;
         let tx = lease.begin_write()?;
+        ledger::reject_undeclared(&tx.open_table(ledger::APPLIED)?, &self.declared())?;
         let source: Schema = bincode::deserialize(
             tx.open_table(SCHEMA)?
                 .get(0)?
@@ -88,7 +89,7 @@ impl Builder {
                 return Err(format!("{name}: {new} does not declare that it reads {old}").into());
             }
         }
-        let relations = references_changed(&source, &target);
+        let relations = links_may_differ(&source, &target);
         if relations {
             extractors.insert("", |_| Ok(Default::default()));
         } else {
