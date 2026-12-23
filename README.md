@@ -1,10 +1,8 @@
 # rust_database
 
-An embedded database for Rust applications. Your structs are the schema, queries run inside your process, and every committed revision stays readable. Other machines can read the same data through a local cache that also works offline.
+The main goal of rust_database is to give a Rust application its own embedded database. Your structs are the schema, queries run inside your process, and every revision stays readable until you decide to forget it. Other machines can read the same data through a local cache that also works offline. It is powered by [redb](https://github.com/cberner/redb).
 
 This guide describes what is implemented today. Every snippet comes from [examples/guide.rs](examples/guide.rs), or uses the same model. Run it with `cargo run --example guide`. Files in `specification/` hold design notes and proposals. Where they disagree with this guide, follow the guide.
-
-**Contents:** [Rules](#rules) · [Model](#define-the-model) · [Open](#open-a-database) · [Query](#query) · [Write](#write) · [Migrate](#migrate) · [History](#history) · [Live updates](#live-updates) · [Other machines](#read-from-other-machines) · [Errors](#errors) · [Limits](#limits)
 
 ## Rules
 
@@ -34,13 +32,15 @@ Read these first. Most mistakes come from breaking one of them.
 
 ## Install
 
-The crate is not on crates.io. Use a path dependency, plus serde for the derive.
+The crate is not on crates.io. Use a git dependency, plus serde for the derive:
 
 ```toml
 [dependencies]
-rust_database = { path = "../rust_database" }
+rust_database = { git = "https://github.com/byme8/rust_database" }
 serde = { version = "1", features = ["derive"] }
 ```
+
+TLS is on by default. If you don't need it, add `default-features = false` and rustls will not be compiled.
 
 ## Define the model
 
@@ -218,7 +218,7 @@ db.delete_plan()
     .delete(project_id, version)?;
 ```
 
-The first type holds the reference and the second is its target. One plan covers up to 4,096 records. Deleted data stays readable in older snapshots, so deleting does not erase it from disk.
+The first type holds the reference and the second is its target. One plan covers up to 4,096 records. Deleted data stays readable in older snapshots, so it is still on disk. To erase it, see [Forget and shrink](#forget-and-shrink).
 
 ### Retry safely
 
@@ -336,6 +336,31 @@ let original = then.resolve(task_id)?;
 
 `db.revision_at_micros(time)?` turns a Unix time in microseconds into a revision. `db.changes_since(revision, limit)?` lists which records each commit changed.
 
+### Forget and shrink
+
+By default, the file keeps all history. If you want to erase old data, do it in two steps:
+
+```rust
+db.forget_before(db.peer(0)?.snapshot().revision())?;
+let freed = db.shrink()?;
+```
+
+`forget_before` removes everything that only older revisions can see. Reads at that revision and later give the same result as before. Reads below it fail with `revision forgotten`. An ID is never used again, even if its record is forgotten.
+
+`shrink` copies the living data to a new file and swaps it in. After that, the forgotten bytes are not in the file. It needs free disk space for the copy, and other handles wait until it is done. Don't call it inside a transaction.
+
+On a large file it can take seconds. If you need to stop it, use `shrink_while` like this:
+
+```rust
+let freed = db.shrink_while(|| !is_leaving.load(Ordering::Relaxed))?; // None if it was stopped
+```
+
+The closure runs while the database is locked, so don't touch the database inside it.
+
+`db.floor()?` returns the oldest readable revision. `db.free_bytes()?` tells how much space a shrink can give back, but it walks every page.
+
+If you publish the data, publish first and forget after. Otherwise, the publication has to start in a new directory.
+
 ## Live updates
 
 ```rust
@@ -403,6 +428,9 @@ Errors are boxed messages, not an enum.
 | Compile error: `<type>` does not describe its layout | Add `#[derive(Layout)]` to that type, or `#[opaque]` to the field |
 | `database busy in another instance` | Another process held the file for over 10 seconds |
 | `missing segment` | Offline, and this data was never downloaded |
+| `revision forgotten` | The revision is older than the last `forget_before`. Call `sync` and take a new snapshot |
+| `publication is older than the forgotten history` | Publish to a new directory |
+| `shrink inside a transaction` | Call `shrink` after the transaction |
 
 ## Limits
 
@@ -410,6 +438,6 @@ Errors are boxed messages, not an enum.
 - One writer at a time. Every commit is flushed to disk, about 5 ms on the development Mac. Group related writes into one transaction.
 - Processes sharing one file slow each other down, reads included. With three writing at once an insert took about 27 ms each. For many readers, publish the data instead.
 - No SQL, joins, full-text search or async API.
-- The writer file keeps all history and grows with every change.
+- The file grows with every change until you forget and shrink.
 - The derive macro supports structs with named fields and no generics.
 - TLS between two separate machines, and recovery time after a crash on a large file, have not been tested.
